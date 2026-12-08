@@ -206,5 +206,6 @@ redistributed; the synthetic example is the reproducible path.
 
 **openJiuwen GitHub link; public project version:**
 - openJiuwen repo: https://github.com/openJiuwen-ai/jiuwenswarm
-- Project version: `volarb` 1.0.0. The exact commit is the one that adds this README on
-  `main` (see the repository's commit history).
+- Project version: `volarb` 1.0.0, commit
+  [`d896892f27b37d1e522bd7defa57c5dc8ed01fa3`](https://github.com/notificationinfastructure-prog/btc-vol-arbitrage-scanner/commit/d896892f27b37d1e522bd7defa57c5dc8ed01fa3).
+  Later commits change only this line.
