@@ -1,0 +1,51 @@
+{
+  "run_id": "volarb_20261118_sensitivity_ann365",
+  "volarb_version": "1.0.0",
+  "python": "3.12.4",
+  "numpy": "1.26.4",
+  "pandas": "2.2.2",
+  "config_file": "sensitivity_annualization_365.yaml",
+  "config_sha256": "95ff7081fab5cdda974e1b25b5aeb044193d2dedc22b0566f64694613bd66abf",
+  "snapshot_time_utc": "2026-11-18T11:22:51+00:00",
+  "valuation_date": "2026-11-18",
+  "time_split": {
+    "train_start": "2020-01-01",
+    "train_end": "2022-12-31",
+    "validation_start": "2023-01-01",
+    "validation_end": "2024-06-30",
+    "test_start": "2025-01-01",
+    "test_end": "2026-11-16"
+  },
+  "inputs": {
+    "btc_spot": {
+      "file": "yf_spot_BTC_USD.csv",
+      "sha256": "33566b5d39b4b3b8b8874f1395a6e3142f6fc7f54d81974a79eb127ab43240e2",
+      "bytes": 276880
+    },
+    "vix": {
+      "file": "yf_spot_vix_VIX.csv",
+      "sha256": "3bbdf824da021dc0978d1f2bf967a0b0a9f4a4cb338899788853f53948114ed8",
+      "bytes": 207693
+    },
+    "rate_3m": {
+      "file": "fred_DGS3MO.csv",
+      "sha256": "6c17299d033b9c194d704274a3ec8313b81f104a12a642baaca98a7735e73d8f",
+      "bytes": 28416
+    },
+    "rate_1y": {
+      "file": "fred_DGS1.csv",
+      "sha256": "73b7c8ebc932fe805323c97ee43444973ac527a3e221a4a15e4da689e729fc3f",
+      "bytes": 28414
+    },
+    "book_summary": {
+      "file": "deribit_get_book_summary_by_currency_BTC_option.json",
+      "sha256": "88a0e56bfb20ac5d4b04627ab238330305f58dce40058a1b0408127e790fdb13",
+      "bytes": 509864
+    },
+    "instruments": {
+      "file": "deribit_get_instruments_BTC_option_false_1000.json",
+      "sha256": "eda221b8382284f48c5950b8d1be6a1c5ba4123559f1361ccafb07740ade96a9",
+      "bytes": 819365
+    }
+  }
+}

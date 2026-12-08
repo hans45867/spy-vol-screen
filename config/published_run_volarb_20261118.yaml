@@ -1,0 +1,56 @@
+# Parameters of the published run volarb_20261118 (Gate B frozen 2026-11-18), re-run with
+# the corrected scenario-simulation accounting. All paths are relative to this file.
+#
+# The cached raw payloads of that run are not redistributed (Yahoo Finance and Deribit
+# terms). If you hold them, point --data-dir at the directory that contains the files
+# listed under data.files; otherwise use config/example_synthetic.yaml.
+run_id: volarb_20261118_corrected
+output_dir: ../runs/volarb_20261118_corrected
+
+data:
+  dir: ../data/volarb_20261118          # override with --data-dir
+  files:
+    btc_spot: yf_spot_BTC_USD.csv
+    vix: yf_spot_vix_VIX.csv
+    rate_3m: fred_DGS3MO.csv
+    rate_1y: fred_DGS1.csv
+    book_summary: deribit_get_book_summary_by_currency_BTC_option.json
+    instruments: deribit_get_instruments_BTC_option_false_1000.json
+  # Deribit book summary fetched 2026-11-18 19:22:51 +08:00 (data_fetch_log.jsonl)
+  snapshot_time_utc: "2026-11-18T11:22:51Z"
+
+time_split:
+  train_start: 2020-01-01
+  train_end: 2022-12-31
+  validation_start: 2023-01-01
+  validation_end: 2024-06-30
+  test_start: 2025-01-01      # 2024-07-01..2024-12-31 is the embargo (never read)
+  test_end: 2026-11-16
+
+volatility:
+  window: 21
+  yang_zhang_k: 0.34
+  annualization_days: 252     # as published; see README "Known limitations"
+  blend_weights: {ewma: 0.5, yang_zhang: 0.5}   # Gate B amendment, user decision 2026-11-18
+
+scan:
+  quote_age_max_hours: 24
+  max_spread_pct_of_mid: 0.15
+  min_open_interest: 500
+  min_volume: 100
+  divergence_z_threshold: 2.0
+  min_abs_divergence_vol_pts: 3.0
+  fdr_alpha: 0.05
+  size_contracts: 1
+
+costs:
+  vix_stress_threshold: 25
+  spread_pctile_stress_threshold: 90
+  option_spread_fraction: {normal: 0.03, stress: 0.08}
+  hedge_bps_one_way: {normal: 10, stress: 25}
+  commission_per_contract_side: 0.65
+
+statistics:
+  # The published run logged 72 validation evaluations (6 estimators and 6 pricing
+  # models x 6 assets); keep that count for the deflated Sharpe ratio.
+  n_trials_override: 72

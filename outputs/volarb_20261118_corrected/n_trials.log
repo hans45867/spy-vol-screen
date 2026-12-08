@@ -1,0 +1,7 @@
+asset=BTC-USD estimator=close_to_close validation_evaluation trial_index=0 config_sha256=f03ed1bad5b5 val_rmse=0.000000
+asset=BTC-USD estimator=parkinson validation_evaluation trial_index=1 config_sha256=ec77d91f2dfe val_rmse=0.046231
+asset=BTC-USD estimator=garman_klass validation_evaluation trial_index=2 config_sha256=d1946ebdbce4 val_rmse=0.063743
+asset=BTC-USD estimator=yang_zhang validation_evaluation trial_index=3 config_sha256=03be351a20b6 val_rmse=0.047790
+asset=BTC-USD estimator=ewma validation_evaluation trial_index=4 config_sha256=089c5ab2578d val_rmse=0.043316
+asset=BTC-USD estimator=garch validation_evaluation trial_index=5 config_sha256=dd0f339e1e38 val_rmse=0.210730
+n_trials_total=6

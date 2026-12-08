@@ -1,73 +1,83 @@
 ---
 name: btc-vol-arbitrage-scanner
-description: A rigorous, time-split-aware volatility-arbitrage scanner for BTC options (Deribit). It fetches data, calibrates models, executes a gated arbitrage scan, and outputs an auditable trade-candidate report with a Cost Sensitivity Matrix.
+description: A time-split-aware volatility screen and cost-sensitivity tool for Deribit BTC options. It fetches data, calibrates realized-volatility estimators on train/validation only, screens IV against a frozen fair-vol benchmark with FDR control, estimates trading costs, runs a scenario simulation of delta-hedged positions, independently re-checks the numbers, and writes an auditable report. Two human approval gates.
 ---
 
-# BTC Volatility Arbitrage Scanner
+# BTC Volatility Screen and Cost-Sensitivity Tool
 
 ## 1. Scope
-This skill provides a reusable financial procedure for a desk quant to identify BTC options where implied volatility (IV) diverges materially from model-fair volatility. It accounts for term structure, skew, liquidity, and tail risk. 
+For a desk quant who wants to rank Deribit BTC options by how far their implied volatility
+(IV) sits from a realized-volatility benchmark, see how much of that gap survives trading
+costs, and see how a delta-hedged book of the flagged contracts would have behaved under
+stated assumptions.
 
-The procedure strictly enforces data lineage, prevents parametric (LLM) leakage, and requires two human-in-the-loop approval gates (Gate A: Pre-fetch, Gate B: Pre-freeze) to prevent look-ahead bias and peeking at test data.
+What it does not do: it does not establish that an option is mispriced, and its P&L is a
+**scenario simulation**, not a causal historical backtest. The contracts and their IV come
+from one snapshot taken after the simulated period, and no historical option prices are
+used. Report it as such in every narrative.
 
-## 2. Required Inputs & Dependencies
-- **Environment:** `pandas`, `numpy`, `scipy`, `yfinance`, `requests`, `openpyxl`. 
-- **Data Sources:** Deribit Public API (BTC Options), Yahoo Finance (BTC-USD Spot), FRED API (Risk-Free Rate).
-- **Configuration (`config.yaml`):** 
-  - Time-split boundaries (train/val/test/embargo).
-  - Volatility estimators to test.
-  - Pricing models to calibrate.
-  - Transaction cost parameters (spreads, delta-hedge costs).
-- **Approvals:** User must provide explicit text approvals for Gate A and Gate B.
+All numbers come from the `volarb` package (`src/volarb`). The agent runs the commands below,
+waits at the gates, and writes narrative only from the generated files.
 
-## 3. Procedure (Workflow)
+## 2. Inputs and dependencies
+- Python 3.10+, `pip install -r requirements.txt && pip install -e .`
+- Config: `config/published_run_volarb_20261118.yaml` (template for live runs) or
+  `config/example_synthetic.yaml` (offline example). Paths are relative to the config file.
+- Sources (no keys): Deribit public API, Yahoo Finance (BTC-USD, ^VIX), FRED (DGS3MO, DGS1).
+- Approvals: explicit text approval at Gate A and Gate B, bound to SHA-256 hashes.
 
-### Phase 1: Configuration & Gate A (Pre-Fetch)
-1. Read the `config.yaml` and validate the required fields.
-2. Generate the "End-to-End Plan" and the "Requirement-to-Artifact Matrix".
-3. **WAIT** for the user's explicit Gate A approval. 
-4. Bind the approval to the SHA-256 hash of `config.yaml`.
+## 3. Procedure
 
-### Phase 2: Data Acquisition (Post-Gate A)
-1. Fetch BTC spot history (`yfinance "BTC-USD"`) and BTC options data from Deribit (`get_instruments`, `get_book_summary_by_currency`).
-2. Fetch Risk-Free rates (FRED).
-3. Cache raw payloads to `runs/<run_id>/raw/` and record the SHA-256 fingerprints.
-4. Record all fetches in `runs/<run_id>/data_fetch_log.jsonl`.
-5. **FAIL** the run if historical data is unavailable; do not forward-fill silently.
+### Phase 1: configuration and Gate A (before any fetch)
+1. Validate the config (`volarb` raises `ConfigError`, exit code 4, on a bad split or weights).
+2. Present the plan: time split, universe filters, cost parameters, scenarios.
+3. **Wait** for the user's Gate A approval; record it with the config's SHA-256.
 
-### Phase 3: Model Calibration & Gate B (Pre-Freeze)
-1. Fit volatility estimators (EWMA, GARCH, etc.) using **only** the TRAIN period (2020-2022).
-2. Select the best model using **only** the VALIDATION period (2023-2024 H1). Increment `n_trials` for every candidate tested.
-3. Compute fair values (Black-Scholes/Monte Carlo).
-4. Present model evidence (estimators, choices, validation stats).
-5. **WAIT** for the user's explicit Gate B approval. 
-6. Bind the approval to the SHA-256 hash of the cached raw payloads. Freeze the baseline weights and seal the TEST window (2025-2026).
+### Phase 2: data acquisition (after Gate A)
+1. `volarb fetch --config <cfg> --data-dir runs/<run_id>/raw`
+2. Every file is hashed and logged in `fetch_log.jsonl`; `snapshot_meta.json` records the
+   option snapshot time.
+3. If any BTC input cannot be fetched after retries, the command stops with
+   `RequiredDataError` (exit code 2). Do not forward-fill, substitute or continue.
 
-### Phase 4: Arbitrage Scan & Backtest (Post-Gate B)
-1. Run the arbitrage scan on the TEST period only.
-2. Apply transaction costs (two-regime spreads, delta-hedge costs, market impact).
-3. Rank candidates: Gross IV-vs-Fair edge → Estimated Costs → **NET edge**. (Drop candidates where net edge <= 0).
-4. Run the delta-hedge P&L backtest.
-5. Generate the **Cost Sensitivity Matrix** (Official Frozen vs. Frictionless vs. Optimized Weekly) using cached data only. No new fetches allowed.
+### Phase 3: calibration and Gate B (before the test window is read)
+1. `volarb calibrate --config <cfg> --data-dir runs/<run_id>/raw --out runs/<run_id>`
+   fits on train, evaluates on validation, never reads data on or after `test_start`, and
+   writes `estimators.csv`, `n_trials.log`, `frozen_params.json`.
+2. Present the evidence and state its limits: `val_rmse` is agreement with trailing realized
+   vol (not a forecast test); `forecast_rmse_val` is the predictive error on validation.
+3. **Wait** for Gate B approval (including the blend weights); record it with the hashes in
+   `frozen_params.json`. Any change after this point must be reported as a sensitivity.
 
-### Phase 5: Reporting & Review
-1. Act as the "Reviewer": Independently recompute IV and fair vol from raw cached payloads.
-2. Verify the time-split (no leakage), verify `n_trials`, and apply FDR/Deflated-Sharpe correction.
-3. Generate `arb_report.xlsx` (including the Cost Sensitivity Matrix sheet and Decision-Node Data Lineage sheet).
-4. Generate `analytical_note.md` with limitations and approval reproductions.
+### Phase 4: screen, scenario simulation, checks, report (after Gate B)
+1. `volarb run --config <cfg> --data-dir runs/<run_id>/raw --out runs/<run_id>`
+2. The screen ranks by |z| then net edge after costs and drops net edge <= 0. It reports
+   Benjamini-Hochberg q-values; say plainly when nothing is significant.
+3. The scenario simulation runs the official, frictionless, 3x-cost and weekly-hedge
+   scenarios (the cost-sensitivity matrix) with `net = gross + interest - costs` per row.
+4. `recompute.py` re-derives fair vol, divergences, z, q, costs, the P&L identity and the
+   official-scenario marks independently. A failed check stops the run (exit code 3).
+5. `analytical_note.md` and `arb_report.xlsx` are generated; interpretive sentences (for
+   example about jump days) are chosen from the signs of the numbers.
 
-## 4. Checks & Failure Handling
-- **Time-Split Integrity:** The agent MUST fail if any train parameter was informed by validation/test data, or if the test window is read before Gate B.
-- **Data Integrity:** If Deribit API fails, retry with backoff. If still failing, mark SKIPPED with reason. Never fabricate data.
-- **Parametric Leakage:** All numbers must be produced by deterministic code. The LLM may only write narrative based on cited evidence_refs.
-- **Spread Filter:** Strikes whose quoted spread exceeds the configured % of mid must be marked SKIPPED (same as failed fetch), never silently included.
+## 4. Checks and failure handling
+- **Time split.** Calibration input must end before `test_start` (asserted; tested).
+- **Required data.** Missing, empty, truncated or gappy BTC data stops the run with exit code 2.
+- **No parametric leakage.** Numbers come only from code over hashed inputs; narrative may
+  only cite files in the output directory.
+- **Filters.** Quotes failing spread, open-interest, volume or quote-age filters are excluded
+  from the screen and counted in `scan_facts.json`.
+- **Wording.** Call the P&L a scenario simulation; call the pricing and inversion results
+  consistency checks; do not present them as predictive evidence or as proof of arbitrage.
 
-## 5. Outputs
-- `runs/<run_id>/arb_report.xlsx` (Contains trade tickets, P&L, Cost Sensitivity, Data Lineage).
-- `runs/<run_id>/analytical_note.md` (Narrative, limitations, reviewer summary).
-- `runs/<run_id>/data_fetch_log.jsonl` (Evidence of all tool calls).
-- `runs/<run_id>/raw/` (Cached payloads).
+## 5. Outputs (in `runs/<run_id>/`)
+`analytical_note.md`, `arb_report.xlsx`, `tickets.csv`, `screen_universe.csv`,
+`cost_sensitivity.csv`, `scenario_daily.csv`, `per_ticket.csv`, `jump_days.csv`,
+`checks.json`, `data_manifest.json`, `frozen_params.json`, `estimators.csv`, `n_trials.log`.
 
-## 6. Attribution & Limitations
-- **Attribution:** Built for the Finance with AI Agents course, utilizing the openJiuwen/WorkSwarm framework.
-- **Limitations:** Deribit API history depth may not reach 2020-01-01. The user must verify the `data_start` logged in `data_fetch_log.jsonl`. Model-fair volatility is subject to estimator bias and crypto counterparty risk.
+## 6. Attribution and limitations
+Built for the HKUST Finance x AI WorkSwarm final project (openJiuwen/WorkSwarm). Limitations:
+Deribit gives only a current snapshot; fair vol is flat across strikes; 252-day annualization
+(see the README's sensitivity); US Treasury financing with no BTC borrow fee; Deribit fees and
+counterparty risk not modelled. See `docs/ERRATA_volarb_20261118.md` for corrections to the
+first published run.

@@ -1,0 +1,15 @@
+{
+  "run_id": "volarb_20261118_corrected",
+  "config_sha256": "f88c30dcc6e810883f3fc1ec4cd6d362c337a2391206c154962a3696b090539b",
+  "btc_spot_sha256": "33566b5d39b4b3b8b8874f1395a6e3142f6fc7f54d81974a79eb127ab43240e2",
+  "calibration_input_last_date": "2024-12-31",
+  "ewma_lambda": 0.92,
+  "yang_zhang_window": 21,
+  "yang_zhang_k": 0.34,
+  "annualization_days": 252.0,
+  "blend_weights": {
+    "ewma": 0.5,
+    "yang_zhang": 0.5
+  },
+  "n_trials_logged": 6
+}

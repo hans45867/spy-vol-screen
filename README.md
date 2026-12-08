@@ -1,44 +1,210 @@
-# BTC Volatility Arbitrage Scanner (WorkSwarm Skill)
+# BTC Volatility Screen and Cost-Sensitivity Tool (WorkSwarm Skill)
+
+`volarb` screens Deribit BTC options for implied volatility (IV) that diverges from a
+realized-volatility benchmark, estimates what it would cost to trade each candidate, and
+runs a **scenario simulation** of delta-hedged positions to show how costs, financing and
+BTC jumps change the outcome. Every number in the report is produced by deterministic code
+and re-derived by an independent check module.
+
+> **What the results do and do not show.** The project is a screening and cost-sensitivity
+> tool, not evidence of a profitable arbitrage. The published run finds no IV divergence
+> that is significant after multiple-testing correction, and its scenario P&L is negative
+> after costs and financing. See [Financial scope](#financial-scope) and
+> [docs/ERRATA_volarb_20261118.md](docs/ERRATA_volarb_20261118.md).
 
 **Finance user, task, and supported scope:**
-Desk quants seeking to identify BTC options where implied volatility (IV) diverges materially from model-fair volatility. The scope is restricted to Deribit BTC options and BTC-USD spot data from 2020 to present.
+A desk quant or student who wants to (1) rank Deribit BTC options by how far their mark IV
+sits from a realized-volatility benchmark, (2) see how much of that gap survives spreads,
+hedging costs, commission and impact, and (3) see how a delta-hedged book of the flagged
+contracts would have behaved along the realized BTC path under stated assumptions. Scope:
+Deribit BTC options (European), BTC-USD daily spot, ^VIX (cost regime) and US Treasury
+rates. Equity and FX options are out of scope (the original run found no usable equity
+quotes and no FX option source).
 
 **Required software/model access and tested versions:**
-- Python 3.10+
-- WorkSwarm (OpenJiuwen)
-- Packages: `pandas`, `numpy`, `scipy`, `yfinance`, `requests`, `openpyxl`
+- Python 3.10 or later; verified on Python 3.12.4 in a fresh virtual environment.
+- Packages pinned in [`requirements.txt`](requirements.txt): numpy 1.26.4, pandas 2.2.2,
+  scipy 1.13.1, PyYAML 6.0.3, openpyxl 3.1.2, arch 9.0.0, requests 2.34.2, yfinance 1.3.0,
+  pytest 7.4.4.
+- No API keys. Network access is needed only for `volarb fetch`; the example runs offline.
+- WorkSwarm (openJiuwen) is needed only to run the agent skill in
+  [`skills/btc-vol-scanner-skill`](skills/btc-vol-scanner-skill/SKILL.md); the package runs
+  without it.
 
 **Input files/fields, units, sources, and data-access instructions:**
-- `config.yaml`: Declares the time-split (Train/Val/Test/Embargo), transaction costs, and model parameters.
-- Data is acquired automatically via Deribit Public API, Yahoo Finance, and FRED.
+
+| config key (`data.files`) | default file | source and format | fields used |
+|---|---|---|---|
+| `btc_spot` | `yf_spot_BTC_USD.csv` | Yahoo Finance `BTC-USD`, daily | Date (UTC), Open, High, Low, Close, Volume (USD) |
+| `vix` | `yf_spot_vix_VIX.csv` | Yahoo Finance `^VIX`, daily | Date, Close (index points) |
+| `rate_3m` | `fred_DGS3MO.csv` | FRED DGS3MO CSV | observation_date, value (percent) |
+| `rate_1y` | `fred_DGS1.csv` | FRED DGS1 CSV | observation_date, value (percent) |
+| `book_summary` | `deribit_get_book_summary_by_currency_BTC_option.json` | Deribit `public/get_book_summary_by_currency?currency=BTC&kind=option` | instrument_name, mark_iv (%), bid_price/ask_price (BTC), open_interest, volume, creation_timestamp (ms) |
+| `instruments` | `deribit_get_instruments_BTC_option_false_1000.json` | Deribit `public/get_instruments?currency=BTC&kind=option&expired=false` | instrument_name, creation_timestamp (listing, ms), strike, option_type |
+| — | `snapshot_meta.json` | written by `volarb fetch` | `book_summary_fetched_at_utc` (or set `data.snapshot_time_utc`) |
+
+`volarb fetch --config <cfg> --data-dir <dir>` downloads all of these and writes
+`fetch_log.jsonl` with a SHA-256 per file. All paths in a config are relative to the config
+file, and `--data-dir` / `--out` override them, so nothing depends on where the repository
+is checked out.
 
 **How to start (exact command or skill invocation):**
-1. Ensure the `btc-vol-scanner-skill` folder is placed in your WorkSwarm `skills/` directory.
-2. Provide the `config.yaml` in your working directory.
-3. Invoke the skill: `swarmskill run btc-vol-arbitrage-scanner`
-4. **Important:** You must provide explicit text approvals for Gate A (Pre-fetch) and Gate B (Pre-freeze) when prompted by the agent.
+
+```bash
+git clone https://github.com/notificationinfastructure-prog/btc-vol-arbitrage-scanner.git
+cd btc-vol-arbitrage-scanner
+python -m venv .venv
+source .venv/bin/activate            # Windows: .venv\Scripts\activate
+pip install -r requirements.txt
+pip install -e .
+
+volarb run --config config/example_synthetic.yaml        # offline example, about 20 s
+pytest                                                   # 63 tests
+
+# live data (a new snapshot, so new results):
+volarb fetch --config config/published_run_volarb_20261118.yaml --data-dir data/live
+volarb run   --config config/published_run_volarb_20261118.yaml --data-dir data/live --out runs/live
+```
+
+`python -m volarb ...` works the same as `volarb ...`. Exit codes: 0 success, 2 required
+data missing or unusable, 3 an independent check failed, 4 configuration error.
+
+As a WorkSwarm skill: copy `skills/btc-vol-scanner-skill` into your WorkSwarm `skills/`
+directory and invoke `btc-vol-arbitrage-scanner`. The agent asks for explicit approval at
+Gate A (before `volarb fetch`) and Gate B (after `volarb calibrate`, before the screen).
 
 **One small example and its expected checks:**
-See `outputs/sample_report.xlsx`. The expected check is that the "Cost Sensitivity Matrix" sheet shows a clear degradation of net edge from Frictionless -> Optimized Weekly -> Official Frozen costs.
+[`examples/synthetic/data`](examples/synthetic/data) holds a fixed synthetic dataset
+(BTC-like spot 2021-2024 with jumps and volatility clustering, VIX, rates, and a 72-option
+Deribit-format snapshot dated 2024-12-31). It is generated by
+`python examples/synthetic/make_synthetic_data.py` with a fixed seed; a test checks that the
+generator reproduces the committed files. `volarb run --config config/example_synthetic.yaml`
+writes `runs/example_synthetic/` and should report:
 
-**Output files and what they mean:**
-- `arb_report.xlsx`: Contains trade tickets, delta-hedge P&L, Cost Sensitivity Matrix, and Data Lineage audit.
-- `analytical_note.md`: Narrative summary and limitations.
-- `data_fetch_log.jsonl`: Audit trail of all data fetches (timestamps, SHA-256 hashes).
+| quantity | expected |
+|---|---|
+| fair vol | 0.440740 |
+| screened / tickets | 25 / 25 (24 short vol, 1 long vol) |
+| significant after BH-FDR at 5% | 0 |
+| official scenario net USD | -7,796.97 (gross -8,846.51, interest +3,166.25, costs 2,116.71) |
+| frictionless / 3x costs / weekly hedge net USD | -5,649.85 / -12,091.21 / -9,402.33 |
+| jump days | 16, contributing -9,829.45 USD |
+| independent checks | 10 of 10 PASS |
+
+The full set is in [`examples/synthetic/expected/key_numbers.json`](examples/synthetic/expected/key_numbers.json),
+and `tests/test_example_end_to_end.py` compares a fresh run against it. The tests also cover
+pricing (textbook values, put-call parity, IV round trip, tree and Monte-Carlo convergence),
+cost accounting (sign convention, per-row identity, spread/hedge/commission/impact formulas,
+frictionless and 3x scenarios) and required-data failures (missing or empty BTC inputs,
+truncated or gappy spot history, unknown snapshot time, Deribit down or empty), each of which
+stops the run with `RequiredDataError` and exit code 2.
+
+**Output files and what they mean:** (in the run's output directory)
+
+| file | content |
+|---|---|
+| `analytical_note.md` | generated narrative; interpretive sentences are chosen from the signs of the numbers |
+| `arb_report.xlsx` | Overview, Estimators, Screen_Universe, Tickets, Cost_Sensitivity, Per_Ticket_Scenarios, Portfolio_Daily_Official, Jump_Days, Jump_Decomposition, Independent_Checks, Data_Lineage |
+| `estimators.csv`, `n_trials.log`, `frozen_params.json` | train/validation evidence, the trial count, the parameters frozen before the screen |
+| `fair_vol.json`, `screen_universe.csv`, `scan_facts.json`, `tickets.csv` | benchmark, every screened option with divergence, z, BH q, costs and net edge; the tickets |
+| `scenario_daily.csv`, `per_ticket.csv`, `portfolio_daily_official.csv`, `cost_sensitivity.csv` | scenario P&L by ticket and day, by ticket, by day, and per scenario |
+| `jump_days.csv` | jump days and their P&L |
+| `checks.json` | independent recomputation results |
+| `data_manifest.json`, `summary.json` | input hashes, versions, snapshot time; key numbers |
 
 **How to verify/reproduce the important result:**
-Use the `scripts/manual_check.py` script to independently recompute the Black-Scholes fair value for the top candidate in the report using raw cached data. Compare the output to the Excel sheet.
+- `volarb check --config <cfg> --out <run dir>` re-runs the independent module
+  [`src/volarb/recompute.py`](src/volarb/recompute.py) against an output directory. It does
+  not import the pipeline's estimator, scan or simulation code; it re-derives fair vol from
+  the raw spot file, the divergences, z-scores, BH q-values and costs, the P&L identity on
+  every row, scenario totals, and re-prices every official-scenario mark, hedge and gross
+  P&L with its own Black-Scholes and rate interpolation.
+- The published run: with the original cached payloads (not redistributed; see below),
+  `volarb run --config config/published_run_volarb_20261118.yaml --data-dir <payloads>`
+  reproduces the published screen exactly (same 25 tickets, order and entry dates; z and
+  q within 4e-12) and the corrected scenario baseline (net -9,634.28 USD, all 327 daily
+  values within 5e-9 of the certified corrected engine). Its outputs are in
+  [`outputs/volarb_20261118_corrected`](outputs/volarb_20261118_corrected).
+
+**Financial scope:**
+- **Screen.** Fair vol is a single number per run (a 50/50 blend of EWMA and Yang-Zhang
+  realized vol). It has no smile or term structure, so skew shows up as divergence. The
+  z-scores rank options against each other on one snapshot; they do not test whether any
+  option is mispriced.
+- **Scenario simulation, not a backtest.** The contracts and their IV come from one
+  snapshot taken after the simulated period. Each position is assumed entered on the day
+  Deribit listed the contract, marked daily at a constant IV equal to the snapshot mark IV,
+  delta-hedged in spot and closed at the end of the test window. No historical option
+  prices are used and a trader on the entry date could not have known the selection. The
+  output shows how the flagged positions would have behaved along the realized BTC path
+  under these assumptions, and how much costs and financing take. It is not a causal
+  historical trading backtest.
+- **Consistency checks are not predictive evidence.** Black-Scholes inversion returning the
+  input vol, and trees/Monte-Carlo agreeing with Black-Scholes, show the pricing code is
+  internally consistent. The published estimator selection metric (agreement with trailing
+  realized vol on the same day) is also not a forecast test. The run now also reports
+  `forecast_rmse_val`, the error in predicting the next 21 days of realized vol on the
+  validation window: about 14 vol points for every estimator in the published data, larger
+  than the average IV-minus-fair-vol gap the screen acts on (9.75 vol points).
 
 **Known failures and limitations:**
-- Deribit API history may not extend back to 2020-01-01 for all expiries. The agent will log the actual start date.
-- Model-fair volatility is subject to estimator bias.
-- Crypto counterparty risk is not modeled.
+- Deribit's public API gives only a current snapshot; BTC option history before the
+  earliest listing (2025-12-25 in the published run) is unavailable, which is why the P&L is
+  a scenario simulation.
+- Annualization: daily vol is annualized with 252 days (as published) while option time uses
+  365-day years and BTC trades every day. With 365 days the mean divergence falls from 9.75
+  to 2.06 vol points, 17 of 26 tickets become long vol, and the official scenario turns
+  from -9,634 to +7,838 USD, mostly through interest. Reported as a sensitivity in
+  [`outputs/volarb_20261118_sensitivity_ann365`](outputs/volarb_20261118_sensitivity_ann365),
+  not adopted, because changing a convention after seeing test-window results would be tuning.
+- Financing: cash earns or pays US Treasury rates and short BTC hedges pay no borrow fee.
+  In the published run interest (-6,568 USD) is larger than gross trading P&L (+2,884 USD).
+- Commission uses a US-listed-option figure (0.65 USD per contract per side); Deribit fees
+  differ. Exchange, custody and counterparty risk are not modelled. Dividends are zero.
+- A fresh `volarb fetch` gives a new snapshot and therefore new results; the published
+  snapshot cannot be downloaded again.
+
+**Repository layout:**
+
+| path | content |
+|---|---|
+| `src/volarb/` | the implementation: `fetch`, `data`, `vol_estimators`, `pricing`, `scan`, `simulate`, `recompute`, `report`, `pipeline`, `cli` |
+| `config/` | `example_synthetic.yaml`, `published_run_volarb_20261118.yaml`, `sensitivity_annualization_365.yaml` |
+| `examples/synthetic/` | generator, fixed dataset, expected key numbers |
+| `tests/` | pricing, cost accounting, required-data failures, end-to-end example |
+| `outputs/` | corrected published run, the annualization sensitivity, and the as-published files (archive) |
+| `provenance/` | the original scripts named in the published report, with machine paths made portable |
+| `docs/ERRATA_volarb_20261118.md` | what changed relative to the published note and why |
+| `skills/btc-vol-scanner-skill/` | the WorkSwarm skill definition |
+
+Programs named in the published report and where they now live:
+
+| published report stage | original script (`provenance/`) | implementation |
+|---|---|---|
+| N2 data fetch | `fetch_phase_a.py`, `fetch_deribit_phase_a.py`, `consolidate_phase_a.py` | `volarb.fetch`, `volarb.data` |
+| N3 estimator evidence | `vol_estimators.py` | `volarb.vol_estimators` |
+| N4 pricing models | `pricing_models.py`, `calibrate_pricing_models.py`, `probe_vol_consistency.py` | `volarb.pricing`, checks in `volarb.scan.fair_vol_surface` |
+| N5 fair-vol surface | `fair_vol_surface.py` | `volarb.vol_estimators.fair_vol_at`, `volarb.scan` |
+| N6 scan, FDR, tickets | `scan_iv_fair.py` | `volarb.scan` |
+| N7 P&L and cost sensitivity | `backtest_engine.py` (published, sign defect), `cost_sensitivity.py`; corrected `backtest_engine_v3.py` | `volarb.simulate` |
+| N8 independent review | `reviewer_recompute.py` and other `reviewer_*.py` | `volarb.recompute` |
+
+The cached raw payloads of the published run (Yahoo Finance, Deribit) are not
+redistributed; the synthetic example is the reproducible path.
 
 **Reused work, AI assistance, license, and attribution:**
 - Built for the HKUST Finance x AI WorkSwarm final project.
-- AI assistance (DeepSeek) was used for code generation and prompt refinement.
-- This project is licensed under the MIT License.
+- AI assistance: DeepSeek was used for code generation and prompt refinement in the
+  original run; Claude (Anthropic) assisted with the December 2026 revision (packaging,
+  tests, synthetic example, independent checks and the corrections in the errata).
+- Methods: Yang and Zhang (2000) volatility estimator; Benjamini and Hochberg (1995) FDR;
+  Bailey and Lopez de Prado (2014) deflated Sharpe ratio; Black-Scholes, Cox-Ross-Rubinstein
+  and Boyle trees.
+- Data: Deribit public API, Yahoo Finance via `yfinance`, FRED (Federal Reserve Bank of
+  St. Louis). Check each provider's terms before redistributing data.
+- Licensed under the MIT License; see [LICENSE](LICENSE).
 
 **openJiuwen GitHub link; public project version:**
-- OpenJiuwen Repo: https://github.com/openJiuwen-ai/jiuwenswarm
-- Project Commit: [Insert exact commit hash after pushing]
+- openJiuwen repo: https://github.com/openJiuwen-ai/jiuwenswarm
+- Project version: `volarb` 1.0.0. The exact commit is the one that adds this README on
+  `main` (see the repository's commit history).

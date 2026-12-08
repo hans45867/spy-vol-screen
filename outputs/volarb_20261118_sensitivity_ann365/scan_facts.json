@@ -1,0 +1,26 @@
+{
+  "universe_n": 26,
+  "material_n": 1,
+  "fdr_significant_n": 0,
+  "fdr_alpha": 0.05,
+  "min_q": 0.11349561729499058,
+  "candidate_n": 26,
+  "dropped_net_le_zero": [],
+  "short_vol_n": 9,
+  "long_vol_n": 17,
+  "divergence_mean_vol_pts": 2.059062313992921,
+  "divergence_sd_vol_pts": 9.693615916594874,
+  "regime": "normal",
+  "vix_close": 23.739999771118164,
+  "option_spread_fraction": 0.03,
+  "quotes_n": 938,
+  "two_sided_n": 892,
+  "snapshot_time_utc": "2026-11-18T11:22:51+00:00",
+  "valuation_date": "2026-11-18",
+  "pricing_consistency_max_abs_vol_pts": {
+    "inversion_error_vol_pts": 1.3384832131535518e-08,
+    "binomial_iv_diff_vol_pts": 0.1324714196226262,
+    "trinomial_iv_diff_vol_pts": 0.030328643673876998,
+    "mc_iv_diff_vol_pts": 1.4429690111783855
+  }
+}

@@ -1,0 +1,69 @@
+{
+  "fair_vol": 0.44073971165953063,
+  "ewma_lambda": 0.92,
+  "universe_n": 25,
+  "material_n": 1,
+  "fdr_significant_n": 0,
+  "candidate_n": 25,
+  "short_vol_n": 24,
+  "long_vol_n": 1,
+  "tickets": [
+    "T001",
+    "T002",
+    "T003",
+    "T004",
+    "T005",
+    "T006",
+    "T007",
+    "T008",
+    "T009",
+    "T010",
+    "T011",
+    "T012",
+    "T013",
+    "T014",
+    "T015",
+    "T016",
+    "T017",
+    "T018",
+    "T019",
+    "T020",
+    "T021",
+    "T022",
+    "T023",
+    "T024",
+    "T025"
+  ],
+  "scenarios": {
+    "official": {
+      "rebalances": 4736,
+      "gross_usd": -8846.50730160819,
+      "interest_usd": 3166.251002523779,
+      "costs_usd": 2116.7108246684907,
+      "net_usd": -7796.967123752901
+    },
+    "frictionless": {
+      "rebalances": 4736,
+      "gross_usd": -8846.50730160819,
+      "interest_usd": 3196.661854343601,
+      "costs_usd": 0.0,
+      "net_usd": -5649.845447264587
+    },
+    "cost_stress_3x": {
+      "rebalances": 4736,
+      "gross_usd": -8846.50730160819,
+      "interest_usd": 3105.4292988841316,
+      "costs_usd": 6350.1324740054715,
+      "net_usd": -12091.210476729528
+    },
+    "weekly_hedge": {
+      "rebalances": 688,
+      "gross_usd": -11403.559957159126,
+      "interest_usd": 3168.3603964583103,
+      "costs_usd": 1167.1268279848757,
+      "net_usd": -9402.326388685691
+    }
+  },
+  "jump_sum_usd": -9829.448635004574,
+  "non_jump_sum_usd": 2032.481511251673
+}
