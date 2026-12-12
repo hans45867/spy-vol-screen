@@ -51,7 +51,7 @@ config are relative to the config file, and `--data-dir` / `--out` override them
 **How to start (exact command or skill invocation):**
 
 ```bash
-git clone https://github.com/notificationinfastructure-prog/spy-vol-screen.git
+git clone https://github.com/hans45867/spy-vol-screen.git
 cd spy-vol-screen
 python -m venv .venv
 source .venv/bin/activate            # Windows: .venv\Scripts\activate
