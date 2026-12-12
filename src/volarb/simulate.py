@@ -1,27 +1,35 @@
 """Scenario simulation of delta-hedged option positions.
 
-WHAT THIS IS: a deterministic "what if" calculation. Each ticket chosen by the scan on
-the snapshot date is entered on the day Deribit listed the contract, marked daily with
-Black-Scholes at a CONSTANT implied volatility equal to the snapshot's mark IV, delta-
-hedged in BTC spot, and closed at the end of the test window.
+WHAT THIS IS: a deterministic "what if" calculation, run as a ROLLING REPLAY. Each ticket
+chosen by the scan on the snapshot date is replayed across the test window as the same
+trade repeated back to back: a contract with the ticket's moneyness (strike / spot) and
+days to expiry, opened on test_start with strike = moneyness x spot that day, marked daily
+with Black-Scholes-Merton at a CONSTANT implied volatility equal to the snapshot IV, delta-
+hedged in shares of the underlying, settled at intrinsic value on the first trading day on
+or after its expiry and immediately replaced by a new contract of the same moneyness and
+tenor. The open contract is closed at model value on test_end. Listing dates are not
+available from the data source, and holding the snapshot contract itself from test_start
+would mark, say, a two-week option as an eighteen-month one at its two-week IV.
 
 WHAT THIS IS NOT: a causal historical backtest. The contracts and the volatility both come
 from a snapshot taken after the simulated period, no historical option prices are used,
 and a trader on the entry date could not have known either. The P&L shows how the
-selected positions would have behaved along the realized BTC spot path under these
+selected positions would have behaved along the realized spot path under these
 assumptions, and how much of that the costs consume. It is not evidence of a profitable
 strategy.
 
-Accounting (corrected sign convention from the volarb_20261122 audit; s = +1 long, -1 short):
-  option leg  = s * (V_t - V_{t-1}) * size
-  hedge       = -s * delta_t * size BTC, P&L = hedge_{t-1} * (S_t - S_{t-1})
-  entry cash  = -s * premium (a seller receives the premium)
+Accounting (s = +1 long, -1 short; m = contract multiplier, shares per contract):
+  option leg  = s * (V_t - V_{t-1}) * size * m
+  hedge       = -s * delta_t * size * m shares, P&L = hedge_{t-1} * (S_t - S_{t-1})
+  dividends   = hedge_{t-1} * D_t on ex-dividend dates (a short hedge pays them)
+  entry cash  = -s * premium (a seller receives the premium), on test_start and every roll
+  settlement  = +s * intrinsic * size * m on a roll day (no spread or commission at expiry)
   fills       = buyer pays model * (1 + half), seller receives model * (1 - half),
-                half = fraction/2 * relative snapshot spread
-  interest    = cash balance * r * days/365 (income when positive)
-  net         = gross + interest - costs      (checked on every row)
-
-Ported from runs/volarb_20261122/code/backtest_engine_v3.py (simulate_ticket_scenario).
+                half = fraction/2 * relative snapshot spread; commission on every opening
+                trade and on the final close
+  borrow      = short hedge notional * borrow_bps_annual * days/365 (a cost)
+  interest    = cash balance * 3-month Treasury rate * days/365 (income when positive)
+  net         = gross + dividends + interest - costs      (checked on every row)
 """
 from __future__ import annotations
 
@@ -36,6 +44,8 @@ from .pricing import bs_price_delta_vega
 from .scan import rate_at_ttm
 
 EULER_GAMMA = 0.5772156649015329
+PNL_COLUMNS = ["gross_usd", "dividend_usd", "interest_usd", "option_spread_usd", "hedge_cost_usd",
+               "borrow_usd", "impact_usd", "commission_usd", "costs_usd", "net_usd"]
 
 
 # --- accounting helpers (unit-tested) ---------------------------------------------------
@@ -84,6 +94,7 @@ def scenario_costs(cfg: dict, scenario: dict) -> dict:
         "frac": {k: 0.0 if zero else float(v) * m for k, v in c["option_spread_fraction"].items()},
         "bps": {k: 0.0 if zero else float(v) * m for k, v in c["hedge_bps_one_way"].items()},
         "commission": 0.0 if zero else float(c["commission_per_contract_side"]) * m,
+        "borrow_bps_annual": 0.0 if zero else float(c["borrow_bps_annual"]) * m,
         "impact_on": not zero, "impact_mult": m,
         "hedge_every_n": int(scenario.get("hedge_every_n", 1)),
     }
@@ -93,19 +104,21 @@ def scenario_costs(cfg: dict, scenario: dict) -> dict:
 class Market:
     """Daily inputs indexed by naive date, looked up causally (last value on or before d)."""
 
-    def __init__(self, ds: Dataset, cfg: dict, quotes: pd.DataFrame):
+    def __init__(self, ds: Dataset, cfg: dict, quotes: pd.DataFrame, dividend_yield: float):
         self.close = ds.spot["Close"].astype(float)
         self.vix = ds.vix
         self.r3 = rate_curve(ds.rate_3m)
         self.r1 = rate_curve(ds.rate_1y)
-        self.adv = ds.spot["Volume"].astype(float).rolling(int(cfg["costs"]["impact"]["adv_window"])).mean()
+        self.q = float(dividend_yield)
+        self.multiplier = float(cfg["underlying"]["contract_multiplier"])
+        self.dividends = ds.dividends.groupby(level=0).sum()
+        # Yahoo reports volume in shares; impact needs dollar volume.
+        dollar_volume = ds.spot["Volume"].astype(float) * self.close
+        self.adv = dollar_volume.rolling(int(cfg["costs"]["impact"]["adv_window"])).mean()
         self.quotes = quotes.set_index("instrument")
         valid = quotes[quotes["spread_pct"] > 0].sort_values("spread_pct")
         self.pctile = pd.Series(np.arange(1, len(valid) + 1) / len(valid) * 100.0,
                                 index=valid["instrument"].values)
-        self.listing = {i["instrument_name"]: pd.to_datetime(i["creation_timestamp"], unit="ms", utc=True)
-                        .tz_localize(None).normalize() for i in ds.instruments if "creation_timestamp" in i}
-        self.first_listing = min(self.listing.values()) if self.listing else None
 
     @staticmethod
     def _last(series, d, default=np.nan):
@@ -134,88 +147,117 @@ def simulate_ticket(ticket: dict, mkt: Market, cfg: dict, costs: dict, test_end:
         return None, "instrument missing from the snapshot quotes"
     q = mkt.quotes.loc[name]
     entry = pd.Timestamp(ticket["entry_date"]).normalize()
-    expiry = pd.Timestamp(q["expiry"]).normalize()
-    if expiry <= entry:
-        return None, "expiry on or before entry"
+    tenor = int(ticket["days_to_expiry"])
+    money = float(ticket["moneyness"])
+    if tenor < 1:
+        return None, "less than one day to expiry at the snapshot"
     if entry > test_end:
-        return None, "listed after test_end"
-    if mkt.first_listing is not None and entry < mkt.first_listing:
-        return None, "entry before the earliest listing in the instruments payload"
+        return None, "entry after test_end"
     dates = [d for d in mkt.close.index if entry <= d <= test_end]
     if len(dates) < 2:
         return None, "fewer than two spot days between entry and test_end"
 
     sim, c = cfg["simulation"], cfg["costs"]
     dpy = float(sim["days_per_year"])
-    iv = float(q["mark_iv"]) / 100.0          # constant IV = snapshot mark IV (declared)
+    iv = float(ticket["iv_pct"]) / 100.0      # constant IV = snapshot IV (declared)
     rel = (q["ask"] - q["bid"]) / q["mid"] if q["mid"] > 0 else 0.0
     pct = float(mkt.pctile.get(name, np.nan))
-    K, typ = float(q["strike"]), q["option_type"]
+    typ = q["option_type"]
+    units = size * mkt.multiplier             # shares controlled by one contract position
+    borrow = costs["borrow_bps_annual"] / 1e4
+
+    def open_contract(d, S):
+        return money * S, d + pd.Timedelta(days=tenor)
 
     recs, prev, hedge, cash = [], None, 0.0, 0.0
-    half = 0.0
+    K = expiry = None
     for i, d in enumerate(dates):
         S = float(mkt.close.loc[d])
-        ttm = max((expiry - d).days / dpy, 1e-6)
-        r = mkt.rate(d, ttm)
         v_ix = mkt._last(mkt.vix, d)
         stress = (not np.isnan(v_ix) and v_ix >= float(c["vix_stress_threshold"])) or \
                  (not np.isnan(pct) and pct >= float(c["spread_pctile_stress_threshold"]))
         regime = "stress" if stress else "normal"
         frac, bps = costs["frac"][regime], costs["bps"][regime] / 1e4
-        V, delta, _ = bs_price_delta_vega(S, K, ttm, r, iv, typ)
-        opt_usd = V * size
+        half = (frac / 2.0) * rel
         adv = mkt.adv_at(d, S)
+        imp_on = costs["impact_on"]
 
-        if prev is None:
-            half = (frac / 2.0) * rel
+        if prev is None:                      # first trade on test_start
+            K, expiry = open_contract(d, S)
+            ttm = tenor / dpy
+            r = mkt.rate(d, ttm)
+            V, delta, _ = bs_price_delta_vega(S, K, ttm, r, iv, typ, mkt.q)
+            opt_usd = V * units
             premium = opt_usd * fill_multiplier(side, half)
             cash = entry_cash(side, premium)
-            hedge = hedge_target(delta, size, side)
+            hedge = hedge_target(delta, units, side)
             h_not = abs(hedge) * S
             h_cost = bps * h_not
             imp = (impact_cost(abs(premium), adv, regime, c["impact"], costs["impact_mult"])
-                   + impact_cost(h_not, adv, regime, c["impact"], costs["impact_mult"])) if costs["impact_on"] else 0.0
+                   + impact_cost(h_not, adv, regime, c["impact"], costs["impact_mult"])) if imp_on else 0.0
             comm = costs["commission"] * size
             cash += -hedge * S - h_cost - imp - comm
-            opt_cost = half * opt_usd
-            recs.append(_rec(d, ticket, regime, 0.0, 0.0, opt_cost, h_cost, imp, comm, 0.0, delta, S, opt_usd, hedge))
+            recs.append(_rec(d, ticket, regime, 0.0, 0.0, 0.0, half * opt_usd, h_cost, 0.0, imp, comm,
+                             delta, S, opt_usd, hedge, K, expiry))
             prev = (V, S, d)
             continue
 
         v_prev, s_prev, d_prev = prev
-        gross = option_leg_pnl(V, v_prev, size, side) + hedge * (S - s_prev)
+        days = (d - d_prev).days
+        interest = cash * mkt.rate(d, 0.0) * days / dpy if days > 0 else 0.0   # 3-month Treasury
+        div = hedge * float(mkt.dividends.get(d, 0.0))
+        b_cost = borrow * max(-hedge, 0.0) * s_prev * days / dpy
+        last = d == dates[-1]
+        roll = d >= expiry and not last
+
+        # mark (or settle) the contract held since the previous day
+        ttm = max((expiry - d).days / dpy, 0.0)
+        V_old, delta, _ = bs_price_delta_vega(S, K, ttm, mkt.rate(d, max(ttm, 1e-6)), iv, typ, mkt.q)
+        gross = option_leg_pnl(V_old, v_prev, units, side) + hedge * (S - s_prev)
+        opt_cost = imp = comm = 0.0
+        if roll:                              # settle at intrinsic, open the next contract
+            cash += side_mult(side) * V_old * units
+            K, expiry = open_contract(d, S)
+            ttm = tenor / dpy
+            V, delta, _ = bs_price_delta_vega(S, K, ttm, mkt.rate(d, ttm), iv, typ, mkt.q)
+            premium = V * units * fill_multiplier(side, half)
+            cash += entry_cash(side, premium)
+            opt_cost = half * V * units
+            imp = impact_cost(abs(premium), adv, regime, c["impact"], costs["impact_mult"]) if imp_on else 0.0
+            comm = costs["commission"] * size
+        else:
+            V = V_old
+        opt_usd = V * units
         n = costs["hedge_every_n"]
-        rebalance = n == 1 or i % n == 0
-        target = hedge_target(delta, size, side) if rebalance else hedge
+        rebalance = n == 1 or i % n == 0 or roll
+        target = hedge_target(delta, units, side) if rebalance else hedge
         dh = target - hedge
         h_not = abs(dh) * S
         h_cost = bps * h_not
-        imp = impact_cost(h_not, adv, regime, c["impact"], costs["impact_mult"]) \
-            if (costs["impact_on"] and rebalance) else 0.0
-        days = (d - d_prev).days
-        interest = cash * r * days / dpy if days > 0 else 0.0
-        last = d == dates[-1]
-        comm = costs["commission"] * size if last else 0.0
-        cash += interest - dh * S - h_cost - imp - comm
+        if imp_on and rebalance:
+            imp += impact_cost(h_not, adv, regime, c["impact"], costs["impact_mult"])
+        if last:                              # close the open contract at model value
+            comm += costs["commission"] * size
+            opt_cost += half * opt_usd
+        cash += div + interest - dh * S - h_cost - b_cost - imp - comm - opt_cost
         hedge = target
-        exit_charge = half * opt_usd if last else 0.0
-        cash -= exit_charge
-        recs.append(_rec(d, ticket, regime, gross, interest, 0.0, h_cost, imp, comm, exit_charge,
-                         delta, S, opt_usd, hedge, rebalanced=rebalance))
+        recs.append(_rec(d, ticket, regime, gross, div, interest, opt_cost, h_cost, b_cost, imp, comm,
+                         delta, S, opt_usd, hedge, K, expiry, rebalanced=rebalance, rolled=roll))
         prev = (V, S, d)
     return recs, None
 
 
-def _rec(d, t, regime, gross, interest, opt_cost, h_cost, imp, comm, exit_charge, delta, S, opt_usd,
-         hedge, rebalanced=True):
-    costs = opt_cost + h_cost + imp + comm + exit_charge
+def _rec(d, t, regime, gross, div, interest, opt_cost, h_cost, b_cost, imp, comm, delta, S,
+         opt_usd, hedge, strike, expiry, rebalanced=True, rolled=False):
+    costs = opt_cost + h_cost + b_cost + imp + comm
     return {"date": d.date().isoformat(), "ticket_id": t["ticket_id"], "instrument": t["instrument"],
-            "side": t["side"], "regime": regime, "spot": S, "option_mark_usd": opt_usd,
-            "hedge_btc": hedge, "delta": delta, "rebalanced": bool(rebalanced),
-            "gross_usd": gross, "interest_usd": interest, "option_spread_usd": opt_cost + exit_charge,
-            "hedge_cost_usd": h_cost, "impact_usd": imp, "commission_usd": comm,
-            "costs_usd": costs, "net_usd": gross + interest - costs}
+            "side": t["side"], "regime": regime, "spot": S, "contract_strike": strike,
+            "contract_expiry": expiry.date().isoformat(), "rolled": bool(rolled),
+            "option_mark_usd": opt_usd, "hedge_shares": hedge, "delta": delta, "rebalanced": bool(rebalanced),
+            "gross_usd": gross, "dividend_usd": div, "interest_usd": interest,
+            "option_spread_usd": opt_cost, "hedge_cost_usd": h_cost, "borrow_usd": b_cost,
+            "impact_usd": imp, "commission_usd": comm,
+            "costs_usd": costs, "net_usd": gross + div + interest - costs}
 
 
 def run_scenarios(tickets: pd.DataFrame, mkt: Market, cfg: dict, test_end: pd.Timestamp):
@@ -238,11 +280,11 @@ def run_scenarios(tickets: pd.DataFrame, mkt: Market, cfg: dict, test_end: pd.Ti
 
 # --- statistics ---------------------------------------------------------------------------
 def portfolio_daily(daily: pd.DataFrame, scenario: str) -> pd.DataFrame:
-    cols = ["gross_usd", "interest_usd", "option_spread_usd", "hedge_cost_usd", "impact_usd",
-            "commission_usd", "costs_usd", "net_usd"]
+    cols = PNL_COLUMNS
     d = daily[daily["scenario"] == scenario]
     out = d.groupby("date")[cols].sum().sort_index()
     out["rebalances"] = d.groupby("date")["rebalanced"].sum()
+    out["rolls"] = d.groupby("date")["rolled"].sum()
     return out
 
 
@@ -284,9 +326,9 @@ def deflated_sharpe(pnl: pd.Series, n_trials: int) -> dict:
 def jump_decomposition(close: pd.Series, pnl: pd.Series, cfg: dict):
     """Split portfolio P&L into jump days and the remaining days.
 
-    Jump day: |BTC daily return| >= max(sigma_multiple * rolling sigma, min_abs_return).
+    Jump day: |daily return| >= max(sigma_multiple * rolling sigma, min_abs_return).
     The two parts always add up to the total, and the non-jump mean is taken over
-    non-jump days only (the published note's -86.98 was the all-day mean).
+    non-jump days only.
     """
     j = cfg["simulation"]["jump"]
     ret = close.sort_index().pct_change().dropna()
@@ -300,9 +342,9 @@ def jump_decomposition(close: pd.Series, pnl: pd.Series, cfg: dict):
         thr = max(float(j["sigma_multiple"]) * s, float(j["min_abs_return"])) if pd.notna(s) \
             else float(j["min_abs_return"])
         if abs(r) >= thr:
-            rows.append({"date": d, "btc_return": r, "rolling_sigma": None if pd.isna(s) else float(s),
+            rows.append({"date": d, "spot_return": r, "rolling_sigma": None if pd.isna(s) else float(s),
                          "threshold": thr, "net_usd": float(pnl.loc[d])})
-    jf = pd.DataFrame(rows, columns=["date", "btc_return", "rolling_sigma", "threshold", "net_usd"])
+    jf = pd.DataFrame(rows, columns=["date", "spot_return", "rolling_sigma", "threshold", "net_usd"])
     is_jump = pnl.index.isin(jf["date"])
     jp, nj = pnl[is_jump], pnl[~is_jump]
     total = float(pnl.sum())

@@ -1,27 +1,32 @@
-# Reproducible example on the fixed synthetic dataset in examples/synthetic/data.
-# Same methods and parameters as the published run; shorter windows to keep it small.
+# Reproducible example on the fixed synthetic SPY-like dataset in examples/synthetic/data.
+# Same methods and parameters as a live run; shorter windows to keep it small.
 # Paths are relative to this file.
 run_id: example_synthetic
 output_dir: ../runs/example_synthetic
 
+underlying:
+  symbol: SPY
+  contract_multiplier: 100
+  dividend_yield: null          # trailing 12-month dividends / spot, from spy_dividends.csv
+
 data:
   dir: ../examples/synthetic/data
   files:
-    btc_spot: btc_spot.csv
+    spot: spy_spot.csv
+    dividends: spy_dividends.csv
     vix: vix.csv
     rate_3m: fred_DGS3MO.csv
     rate_1y: fred_DGS1.csv
-    book_summary: deribit_book_summary.json
-    instruments: deribit_instruments.json
-  snapshot_time_utc: null       # read from snapshot_meta.json (2024-12-31T12:00:00Z)
+    option_chain: spy_option_chain.csv
+  snapshot_time_utc: null       # read from snapshot_meta.json (2024-12-31T15:00:00Z)
 
 time_split:
-  train_start: 2021-01-01
-  train_end: 2022-06-30
-  validation_start: 2022-07-01
-  validation_end: 2023-06-30
-  test_start: 2024-01-01        # 2023-07-01..2023-12-31 is the embargo
-  test_end: 2024-12-29          # snapshot is two days later, as in the published run
+  train_start: 2019-01-02
+  train_end: 2021-06-30
+  validation_start: 2021-07-01
+  validation_end: 2022-12-30
+  test_start: 2024-07-01        # 2023-01-01..2024-06-30 is the embargo
+  test_end: 2024-12-27          # last full week before the snapshot
 
 volatility:
   window: 21

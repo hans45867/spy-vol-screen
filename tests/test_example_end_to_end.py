@@ -10,7 +10,7 @@ import pytest
 from conftest import EXAMPLE_CONFIG, EXAMPLE_DATA, ROOT
 from volarb.config import load_config
 from volarb.data import load_dataset
-from volarb.report import jump_sentence
+from volarb.report import iv_level_sentence, jump_sentence
 from volarb.simulate import jump_decomposition
 from volarb.vol_estimators import evaluate_estimators
 
@@ -22,12 +22,15 @@ def key_numbers(summary: dict) -> dict:
     sc = summary["scan"]
     return {
         "fair_vol": summary["fair_vol"]["fair_vol"],
+        "dividend_yield": summary["fair_vol"]["dividend_yield"],
         "ewma_lambda": summary["ewma_lambda"],
         "universe_n": sc["universe_n"], "material_n": sc["material_n"],
         "fdr_significant_n": sc["fdr_significant_n"], "candidate_n": sc["candidate_n"],
+        "tickets_n": sc["tickets_n"],
         "short_vol_n": sc["short_vol_n"], "long_vol_n": sc["long_vol_n"],
         "tickets": summary["tickets"],
-        "scenarios": {k: {c: v[c] for c in ("rebalances", "gross_usd", "interest_usd", "costs_usd", "net_usd")}
+        "scenarios": {k: {c: v[c] for c in ("rebalances", "rolls", "gross_usd", "dividend_usd", "interest_usd",
+                                            "costs_usd", "net_usd")}
                       for k, v in summary["scenarios"].items()},
         "jump_sum_usd": summary["jump_decomposition"]["jump_sum_usd"],
         "non_jump_sum_usd": summary["jump_decomposition"]["non_jump_sum_usd"],
@@ -69,6 +72,15 @@ def test_note_calls_it_a_scenario_simulation(example_run):
     assert "scenario simulation" in note
     assert "not a causal historical backtest" in note
     assert "numerical consistency checks" in note
+    assert "SPY" in note and "BTC" not in note and "Deribit" not in note
+
+
+def test_screen_keeps_only_out_of_the_money_contracts(example_run):
+    _, out, _ = example_run
+    u = pd.read_csv(out / "screen_universe.csv")
+    calls, puts = u[u["option_type"] == "call"], u[u["option_type"] == "put"]
+    assert (calls["strike"] >= calls["spot"]).all() and (puts["strike"] <= puts["spot"]).all()
+    assert len(calls) and len(puts)
 
 
 def test_jump_and_non_jump_days_add_up(example_run):
@@ -90,10 +102,16 @@ def test_jump_wording_follows_the_signs():
     assert "Jump days were profitable" in jump_sentence({**base, "jump_sum_usd": 5.0, "non_jump_sum_usd": -8.0})
 
 
+def test_iv_level_wording_follows_the_numbers():
+    assert "overstates" in iv_level_sentence({"vix_snapshot": 25.0, "vix_test_mean": 16.0}, 20, 5)
+    assert "understates what the" in iv_level_sentence({"vix_snapshot": 13.0, "vix_test_mean": 18.0}, 20, 5)
+    assert "less distorting" in iv_level_sentence({"vix_snapshot": 17.0, "vix_test_mean": 17.5}, 20, 5)
+
+
 def test_jump_decomposition_on_known_data():
     days = pd.date_range("2024-01-01", periods=60)
     rng = np.random.default_rng(0)
-    close = pd.Series(100 * np.exp(np.cumsum(rng.normal(0, 0.01, 60))), index=days)
+    close = pd.Series(100 * np.exp(np.cumsum(rng.normal(0, 0.004, 60))), index=days)  # SPY-like noise
     close.iloc[40:] *= 1.2                                   # one 20% jump on day 40
     pnl = pd.Series(1.0, index=days)
     pnl.iloc[40] = -50.0

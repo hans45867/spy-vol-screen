@@ -11,7 +11,7 @@ class ConfigError(VolarbError):
 
 
 class RequiredDataError(VolarbError):
-    """Essential BTC data could not be obtained or is unusable.
+    """Essential input data could not be obtained or is unusable.
 
     Raised instead of forward-filling, substituting or silently skipping, so that a run
     without the data it needs stops with a clear message and exit code 2.

@@ -1,14 +1,14 @@
 """Fetch live inputs from public sources into a data directory.
 
-Sources (no API keys): Yahoo Finance via yfinance (BTC-USD, ^VIX), the FRED CSV endpoint
-(DGS3MO, DGS1) and the Deribit public API (book summary and instrument list for BTC
-options). Each file is written in its provider's format, hashed, and logged to
-fetch_log.jsonl. A fetch that fails after retries raises RequiredDataError: the run stops
-rather than continuing with partial BTC data.
+Sources (no API keys): Yahoo Finance via yfinance (the option chain, daily history and
+dividends of the configured symbol, and ^VIX) and the FRED CSV endpoint (DGS3MO, DGS1).
+Each file is written in its provider's format, hashed, and logged to fetch_log.jsonl. A
+fetch that fails after retries raises RequiredDataError: the run stops rather than
+continuing with partial data.
 
-A new fetch gives a new snapshot. It does not reproduce the published run, whose option
-snapshot (2026-11-18) cannot be re-downloaded; use the synthetic example to reproduce
-results exactly.
+Fetch during US market hours: outside them Yahoo often shows zero bids, and the screen
+then has nothing to work with. A new fetch gives a new snapshot and therefore new results;
+use the synthetic example to reproduce results exactly.
 """
 from __future__ import annotations
 
@@ -17,14 +17,14 @@ import json
 import time
 from pathlib import Path
 
+import pandas as pd
 import requests
 
 from .data import sha256_file
 from .errors import RequiredDataError
 
-DERIBIT = "https://www.deribit.com/api/v2/public"
 FRED = "https://fred.stlouisfed.org/graph/fredgraph.csv"
-USER_AGENT = "volarb/1.0"
+USER_AGENT = "volarb/2.0"
 
 
 def _retry(fn, what: str, attempts: int = 4, base_delay: float = 2.0):
@@ -45,23 +45,46 @@ def _get(session, url, params=None):
     return r
 
 
-def _deribit(session, method, params):
-    payload = _get(session, f"{DERIBIT}/{method}", params).json()
-    if not isinstance(payload.get("result"), list) or not payload["result"]:
-        raise ValueError(f"Deribit {method} returned no rows")
-    return payload
-
-
-def _yahoo(ticker: str, start: str, end_exclusive: str):
+def _ticker(symbol: str):
     import yfinance as yf  # imported lazily so the offline example does not need network libs
 
-    df = yf.Ticker(ticker).history(start=start, end=end_exclusive, interval="1d", auto_adjust=False)
+    return yf.Ticker(symbol)
+
+
+def _yahoo_history(symbol: str, start: str, end_exclusive: str) -> pd.DataFrame:
+    df = _ticker(symbol).history(start=start, end=end_exclusive, interval="1d", auto_adjust=False)
     if df is None or df.empty:
-        raise ValueError(f"yfinance returned no rows for {ticker}")
+        raise ValueError(f"yfinance returned no rows for {symbol}")
     cols = [c for c in ["Open", "High", "Low", "Close", "Adj Close", "Volume"] if c in df.columns]
     out = df[cols].copy()
     out.index.name = "Date"
     return out
+
+
+def _yahoo_dividends(symbol: str) -> pd.DataFrame:
+    s = _ticker(symbol).dividends
+    if s is None or len(s) == 0:
+        raise ValueError(f"yfinance returned no dividends for {symbol}")
+    out = s.rename("Dividends").to_frame()
+    out.index.name = "Date"
+    return out
+
+
+def _yahoo_option_chain(symbol: str, min_days: int, max_days: int, today: dt.date) -> pd.DataFrame:
+    """Calls and puts for every listed expiry between min_days and max_days from today."""
+    t = _ticker(symbol)
+    expiries = [e for e in (t.options or ())
+                if min_days <= (dt.date.fromisoformat(e) - today).days <= max_days]
+    if not expiries:
+        raise ValueError(f"yfinance lists no {symbol} expiries between {min_days} and {max_days} days")
+    frames = []
+    for e in expiries:
+        oc = t.option_chain(e)
+        frames += [oc.calls, oc.puts]
+    df = pd.concat([f for f in frames if f is not None and len(f)], ignore_index=True)
+    if df.empty:
+        raise ValueError(f"yfinance returned an empty {symbol} option chain")
+    return df
 
 
 def fetch_all(cfg: dict, data_dir, session: requests.Session | None = None) -> dict:
@@ -69,10 +92,12 @@ def fetch_all(cfg: dict, data_dir, session: requests.Session | None = None) -> d
     data_dir = Path(data_dir)
     data_dir.mkdir(parents=True, exist_ok=True)
     files = cfg["data"]["files"]
+    symbol = str(cfg["underlying"]["symbol"]).upper()
     session = session or requests.Session()
     session.headers.setdefault("User-Agent", USER_AGENT)
     start = str(cfg["time_split"]["train_start"])
-    end_excl = (dt.date.today() + dt.timedelta(days=1)).isoformat()
+    today = dt.date.today()
+    end_excl = (today + dt.timedelta(days=1)).isoformat()
     log = []
 
     def record(key, source, endpoint, params, path):
@@ -80,22 +105,25 @@ def fetch_all(cfg: dict, data_dir, session: requests.Session | None = None) -> d
                     "fetched_at_utc": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
                     "file": path.name, "sha256": sha256_file(path), "bytes": path.stat().st_size})
 
-    # Deribit first: the option snapshot is the essential input and is time-stamped.
-    for key, method, params in (
-        ("book_summary", "get_book_summary_by_currency", {"currency": "BTC", "kind": "option"}),
-        ("instruments", "get_instruments", {"currency": "BTC", "kind": "option", "expired": "false"}),
-    ):
-        payload = _retry(lambda: _deribit(session, method, params), f"Deribit {method}")
-        p = data_dir / files[key]
-        p.write_text(json.dumps(payload), encoding="utf-8")
-        record(key, "deribit", f"{DERIBIT}/{method}", params, p)
+    # Option chain first: it is the essential input and its time stamp is the snapshot time.
+    sc = cfg["scan"]
+    lo, hi = int(sc["min_days_to_expiry"]), int(sc["max_days_to_expiry"])
+    chain = _retry(lambda: _yahoo_option_chain(symbol, lo, hi, today), f"Yahoo Finance {symbol} option chain")
+    p = data_dir / files["option_chain"]
+    chain.to_csv(p, index=False)
+    record("option_chain", "yfinance", f"{symbol} option_chain", {"min_days": lo, "max_days": hi}, p)
     snap = log[0]["fetched_at_utc"]
 
-    for key, ticker in (("btc_spot", "BTC-USD"), ("vix", "^VIX")):
-        df = _retry(lambda: _yahoo(ticker, start, end_excl), f"Yahoo Finance {ticker}")
+    for key, ticker in (("spot", symbol), ("vix", "^VIX")):
+        df = _retry(lambda: _yahoo_history(ticker, start, end_excl), f"Yahoo Finance {ticker}")
         p = data_dir / files[key]
         df.to_csv(p)
         record(key, "yfinance", ticker, {"start": start, "end_exclusive": end_excl}, p)
+
+    div = _retry(lambda: _yahoo_dividends(symbol), f"Yahoo Finance {symbol} dividends")
+    p = data_dir / files["dividends"]
+    div.to_csv(p)
+    record("dividends", "yfinance", f"{symbol} dividends", {}, p)
 
     for key, series in (("rate_3m", "DGS3MO"), ("rate_1y", "DGS1")):
         text = _retry(lambda: _get(session, FRED, {"id": series}).text, f"FRED {series}")
@@ -106,7 +134,7 @@ def fetch_all(cfg: dict, data_dir, session: requests.Session | None = None) -> d
         record(key, "fred", FRED, {"id": series}, p)
 
     (data_dir / "snapshot_meta.json").write_text(
-        json.dumps({"book_summary_fetched_at_utc": snap}, indent=2), encoding="utf-8")
+        json.dumps({"option_chain_fetched_at_utc": snap, "symbol": symbol}, indent=2), encoding="utf-8")
     with open(data_dir / "fetch_log.jsonl", "a", encoding="utf-8") as fh:
         for e in log:
             fh.write(json.dumps(e) + "\n")

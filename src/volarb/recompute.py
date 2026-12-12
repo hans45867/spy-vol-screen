@@ -6,16 +6,18 @@ its own Black-Scholes and root finder) and compares against what the pipeline wr
 Every check returns PASS or FAIL with the largest difference found.
 
 Checks:
+  R0 dividend yield  trailing 12-month dividends / spot, from the raw dividends CSV
   R1 fair vol        EWMA + Yang-Zhang blend at the valuation date, from the raw spot CSV
-  R2 divergence      mark IV - fair vol for every screened instrument
+  R2 implied vol     IV re-derived from each bid/ask mid (own pricer, bisection)
+  R2 divergence      IV - fair vol for every screened contract
   R3 z / BH q        cross-sectional z-scores and Benjamini-Hochberg q-values
-  R4 cost in vol pts round-trip cost / vega
-  R5 P&L identity    net = gross + interest - costs on every daily row, every scenario
+  R4 cost in vol pts round-trip cost / vega per contract
+  R5 P&L identity    net = gross + dividends + interest - costs on every daily row, every scenario
   R6 totals          scenario totals equal the sum of their tickets
-  R7 gross re-price  official-scenario gross P&L of every ticket re-priced independently
+  R7 replay          official-scenario rolls, marks, hedge, gross P&L and dividend cash re-derived
   R8 frictionless    the frictionless scenario has zero costs
 Diagnostic (reported, not pass/fail):
-  D1 mid-quote IV    IV implied by the bid/ask mid vs Deribit's mark IV
+  D1 vendor IV       our IV minus the implied vol Yahoo Finance reports for the same contract
 """
 from __future__ import annotations
 
@@ -32,23 +34,24 @@ def _ncdf(x):
     return 0.5 * (1.0 + np.vectorize(math.erf)(x / math.sqrt(2.0)))
 
 
-def _bs(S, K, T, r, sig, is_call):
-    S, K, T, r, sig = (np.asarray(a, dtype=float) for a in (S, K, T, r, sig))
+def _bs(S, K, T, r, sig, is_call, q=0.0):
+    S, K, T, r, sig, q = (np.asarray(a, dtype=float) for a in (S, K, T, r, sig, q))
     st = np.sqrt(T)
-    d1 = (np.log(S / K) + (r + 0.5 * sig * sig) * T) / (sig * st)
+    d1 = (np.log(S / K) + (r - q + 0.5 * sig * sig) * T) / (sig * st)
     d2 = d1 - sig * st
-    call = S * _ncdf(d1) - K * np.exp(-r * T) * _ncdf(d2)
-    put = K * np.exp(-r * T) * _ncdf(-d2) - S * _ncdf(-d1)
-    delta = np.where(is_call, _ncdf(d1), _ncdf(d1) - 1.0)
+    fs, pk = S * np.exp(-q * T), K * np.exp(-r * T)
+    call = fs * _ncdf(d1) - pk * _ncdf(d2)
+    put = pk * _ncdf(-d2) - fs * _ncdf(-d1)
+    delta = np.exp(-q * T) * np.where(is_call, _ncdf(d1), _ncdf(d1) - 1.0)
     return np.where(is_call, call, put), delta
 
 
-def _implied_vol(price, S, K, T, r, is_call):
+def _implied_vol(price, S, K, T, r, is_call, q=0.0):
     """Bisection (not Brent) so the root finder differs from the pipeline's."""
-    lo, hi = 1e-4, 5.0
+    lo, hi = 1e-6, 5.0
     for _ in range(200):
         mid = 0.5 * (lo + hi)
-        p, _ = _bs(S, K, T, r, mid, is_call)
+        p, _ = _bs(S, K, T, r, mid, is_call, q)
         if float(p) > price:
             hi = mid
         else:
@@ -62,10 +65,21 @@ def _check(name, diff, tol, detail=""):
             "max_abs_diff": diff, "tolerance": tol, "detail": detail}
 
 
+def _local_dates(col) -> pd.DatetimeIndex:
+    """'2024-03-15 00:00:00-04:00' -> 2024-03-15 (the provider's own calendar date)."""
+    return pd.DatetimeIndex(pd.to_datetime(col.astype(str).str.slice(0, 10)))
+
+
 def _read_spot(path: Path) -> pd.DataFrame:
     df = pd.read_csv(path)
-    df.index = pd.to_datetime(df["Date"], utc=True).dt.tz_localize(None).dt.normalize()
+    df.index = _local_dates(df["Date"])
     return df[~df.index.duplicated()].sort_index()
+
+
+def _read_dividends(path: Path) -> pd.Series:
+    df = pd.read_csv(path)
+    s = pd.Series(pd.to_numeric(df["Dividends"], errors="coerce").to_numpy(), index=_local_dates(df["Date"]))
+    return s.dropna().groupby(level=0).sum()
 
 
 def run_checks(cfg: dict, out_dir: Path) -> dict:
@@ -77,11 +91,22 @@ def run_checks(cfg: dict, out_dir: Path) -> dict:
     fv = json.loads((out_dir / "fair_vol.json").read_text(encoding="utf-8"))
     surf = pd.read_csv(out_dir / "screen_universe.csv")
     results, diagnostics = [], {}
+    mult = float(cfg["underlying"]["contract_multiplier"])
 
-    # R1 fair vol from the raw spot file
-    spot = _read_spot(data_dir / files["btc_spot"])
+    # R0 dividend yield from the raw dividends file
+    spot = _read_spot(data_dir / files["spot"])
+    divs = _read_dividends(data_dir / files["dividends"])
     vd = pd.Timestamp(fv["valuation_date"])
     s = spot[spot.index <= vd]
+    if cfg["underlying"].get("dividend_yield") is not None:
+        q = float(cfg["underlying"]["dividend_yield"])
+    else:
+        paid = divs[(divs.index > vd - pd.Timedelta(days=365)) & (divs.index <= vd)]
+        q = float(paid.sum()) / float(s["Close"].iloc[-1])
+    results.append(_check("R0 dividend yield from raw dividends", [q - fv["dividend_yield"]], 1e-12,
+                          f"recomputed {q:.6f} vs pipeline {fv['dividend_yield']:.6f}"))
+
+    # R1 fair vol from the raw spot file
     ann = math.sqrt(float(cfg["volatility"]["annualization_days"]))
     lam = float(frozen["ewma_lambda"])
     lr = np.log(s["Close"].to_numpy(float)[1:] / s["Close"].to_numpy(float)[:-1])
@@ -116,47 +141,54 @@ def run_checks(cfg: dict, out_dir: Path) -> dict:
         results.append({"check": "R2-R4 scan", "status": "PASS", "max_abs_diff": 0.0, "tolerance": tol,
                         "detail": "empty screened universe; nothing to recompute"})
     else:
-        # R2 divergence
-        div = surf["mark_iv_pct"].to_numpy() - 100.0 * fair
-        results.append(_check("R2 divergence = mark IV - fair vol", div - surf["divergence_vol_pts"], 1e-6))
+        T, r, K, S0 = (surf[c_].to_numpy(float) for c_ in ("ttm_years", "rate", "strike", "spot"))
+        is_call = (surf["option_type"] == "call").to_numpy()
+        # R2 implied vol from the mid quote, then divergence
+        iv = np.array([100 * _implied_vol(mid, sp, kk, tt, rr, cc, q) for mid, sp, kk, tt, rr, cc in
+                       zip(surf["mid"], S0, K, T, r, is_call)])
+        results.append(_check("R2 implied vol from the bid/ask mid", iv - surf["iv_pct"], 1e-6,
+                              "vol points; own Black-Scholes-Merton and bisection"))
+        div = iv - 100.0 * fair
+        results.append(_check("R2 divergence = IV - fair vol", div - surf["divergence_vol_pts"], 1e-6))
         # R3 z and BH q
         z = (div - div.mean()) / div.std(ddof=1) if len(div) > 1 else np.zeros_like(div)
         p = 2 * (1 - _ncdf(np.abs(z)))
         m = len(p)
         order = np.argsort(p)
         q_sorted = np.minimum.accumulate((p[order] * m / np.arange(1, m + 1))[::-1])[::-1]
-        q = np.empty(m)
-        q[order] = np.minimum(q_sorted, 1.0)
+        q_bh = np.empty(m)
+        q_bh[order] = np.minimum(q_sorted, 1.0)
         results.append(_check("R3 z-scores", z - surf["z"], 1e-9))
-        results.append(_check("R3 BH q-values", q - surf["q_bh"], 1e-9))
+        results.append(_check("R3 BH q-values", q_bh - surf["q_bh"], 1e-9))
         # R4 cost in vol points
-        T, r, K, S0 = (surf[c_].to_numpy(float) for c_ in ("ttm_years", "rate", "strike", "spot"))
-        d1 = (np.log(S0 / K) + (r + 0.5 * fair ** 2) * T) / (fair * np.sqrt(T))
-        vega = S0 * np.exp(-0.5 * d1 ** 2) / math.sqrt(2 * math.pi) * np.sqrt(T) / 100.0
+        d1 = (np.log(S0 / K) + (r - q + 0.5 * fair ** 2) * T) / (fair * np.sqrt(T))
+        vega = mult * S0 * np.exp(-q * T) * np.exp(-0.5 * d1 ** 2) / math.sqrt(2 * math.pi) * np.sqrt(T) / 100.0
         cost = surf["cost_usd_roundtrip"].to_numpy() / vega
         results.append(_check("R4 cost in vol points", (cost - surf["cost_vol_pts"]) / np.maximum(1, cost),
                               1e-9, "relative difference"))
-        # D1 diagnostic: IV implied by the mid quote vs mark IV (vol pts)
-        is_call = (surf["option_type"] == "call").to_numpy()
-        mid_iv = [100 * _implied_vol(mid * sp, sp, kk, tt, rr, cc) for mid, sp, kk, tt, rr, cc in
-                  zip(surf["mid"], S0, K, T, r, is_call)]
-        gap = np.array(mid_iv) - surf["mark_iv_pct"].to_numpy()
-        diagnostics["D1_mid_iv_minus_mark_iv_vol_pts"] = {
-            "min": float(np.min(gap)), "median": float(np.median(gap)), "max": float(np.max(gap))}
+        # D1 diagnostic: our IV vs the vendor's IV (vol pts)
+        gap = iv - pd.to_numeric(surf["vendor_iv_pct"], errors="coerce").to_numpy()
+        gap = gap[np.isfinite(gap)]
+        if len(gap):
+            diagnostics["D1_iv_minus_vendor_iv_vol_pts"] = {
+                "n": int(len(gap)), "min": float(np.min(gap)), "median": float(np.median(gap)),
+                "max": float(np.max(gap))}
 
     # R5-R8 on the scenario P&L
     daily_path = out_dir / "scenario_daily.csv"
     if daily_path.exists() and daily_path.stat().st_size > 0:
         daily = pd.read_csv(daily_path)
-        resid = daily["gross_usd"] + daily["interest_usd"] - daily["costs_usd"] - daily["net_usd"]
-        parts = daily[["option_spread_usd", "hedge_cost_usd", "impact_usd", "commission_usd"]].sum(axis=1)
-        results.append(_check("R5 net = gross + interest - costs (every row)", resid, 1e-6))
+        resid = (daily["gross_usd"] + daily["dividend_usd"] + daily["interest_usd"] - daily["costs_usd"]
+                 - daily["net_usd"])
+        parts = daily[["option_spread_usd", "hedge_cost_usd", "borrow_usd", "impact_usd",
+                       "commission_usd"]].sum(axis=1)
+        results.append(_check("R5 net = gross + dividends + interest - costs (every row)", resid, 1e-6))
         results.append(_check("R5 costs = sum of cost components (every row)", parts - daily["costs_usd"], 1e-6))
         summary = pd.read_csv(out_dir / "cost_sensitivity.csv").set_index("scenario")
         per_t = daily.groupby("scenario")["net_usd"].sum()
         results.append(_check("R6 scenario net = sum over tickets",
                               (per_t - summary.loc[per_t.index, "net_usd"]).to_numpy(), 1e-6))
-        results.append(_gross_reprice(cfg, data_dir, files, daily, out_dir))
+        results.append(_gross_reprice(cfg, data_dir, files, daily, out_dir, q, spot["Close"], divs))
         if "frictionless" in summary.index:
             results.append(_check("R8 frictionless scenario has zero costs",
                                   [summary.loc["frictionless", "costs_usd"]], 1e-12))
@@ -177,49 +209,77 @@ def _fred_daily(path: Path):
     return lambda ords: np.interp(ords, x, y)
 
 
-def _gross_reprice(cfg, data_dir, files, daily, out_dir):
-    """Re-derive every official-scenario ticket path independently:
+def _gross_reprice(cfg, data_dir, files, daily, out_dir, q, spot, divs):
+    """Replay every official-scenario ticket independently from the raw files:
 
-    1. option marks re-priced with this module's own Black-Scholes, its own rate curve
-       (built from the FRED files) and the snapshot mark IV;
-    2. hedge recomputed as -s * delta * size from the same independent pricing;
-    3. gross P&L rebuilt as s*(V_t - V_{t-1})*size + h_{t-1}*(S_t - S_{t-1}) from the raw spot.
-    Returns the largest relative error over all three.
+    the rolling contract schedule (strike = moneyness x spot on each opening day, expiry
+    = opening day + tenor, replaced on the first trading day on or after expiry), option
+    marks with this module's own Black-Scholes-Merton and FRED interpolation, the hedge
+    -s * delta * size * multiplier (held between rebalance days, reset on rolls), gross
+    P&L s*(V_t - V_{t-1})*units + h_{t-1}*(S_t - S_{t-1}), and dividend cash h_{t-1} * D_t.
+    Returns the largest relative error over strikes, marks, hedge, gross and dividends.
     """
     off = daily[daily["scenario"] == "official"]
     tickets = pd.read_csv(out_dir / "tickets.csv")
     surf = pd.read_csv(out_dir / "screen_universe.csv").set_index("instrument")
-    spot = _read_spot(data_dir / files["btc_spot"])["Close"].astype(float)
+    spot = spot.astype(float)
+    mult = float(cfg["underlying"]["contract_multiplier"])
     r3 = _fred_daily(data_dir / files["rate_3m"])
     r1 = _fred_daily(data_dir / files["rate_1y"])
     dpy = float(cfg["simulation"]["days_per_year"])
     every_n = int((cfg["simulation"]["scenarios"].get("official") or {}).get("hedge_every_n", 1))
+
+    def rate(day, ttm):
+        w = min(max((ttm * 365.0 - 90) / (365 - 90), 0.0), 1.0)
+        o = float(day.toordinal())
+        return float(r3(o)) * (1 - w) + float(r1(o)) * w
+
     worst = 0.0
     for t in tickets.itertuples():
-        rows = off[off["ticket_id"] == t.ticket_id]
+        rows = off[off["ticket_id"] == t.ticket_id].reset_index(drop=True)
         if rows.empty:
             continue
-        info = surf.loc[t.instrument]
-        dates = pd.to_datetime(rows["date"])
-        S = spot.reindex(dates).to_numpy()
-        ttm = np.maximum((pd.Timestamp(info["expiry"]) - dates).dt.days.to_numpy() / dpy, 1e-6)
-        ords = dates.map(pd.Timestamp.toordinal).to_numpy(float)
-        days = ttm * 365.0
-        w = np.clip((days - 90) / (365 - 90), 0.0, 1.0)
-        r = r3(ords) * (1 - w) + r1(ords) * w
-        is_call = info["option_type"] == "call"
-        V, delta = _bs(S, float(info["strike"]), ttm, r, float(info["mark_iv_pct"]) / 100.0, is_call)
-        size = int(t.size_contracts)
+        is_call = surf.loc[t.instrument, "option_type"] == "call"
+        sig = float(surf.loc[t.instrument, "iv_pct"]) / 100.0
+        units = int(t.size_contracts) * mult
         s = -1.0 if t.side == "short_vol" else 1.0
-        h = -s * delta * size
-        if every_n > 1:  # hold the hedge between rebalance days
-            idx = np.arange(len(h))
-            h = h[(idx // every_n) * every_n]
-        gross = np.r_[0.0, s * np.diff(V) * size + h[:-1] * np.diff(S)]
-        scale = max(1.0, float(np.max(np.abs(V * size))))
+        dates = [pd.Timestamp(x) for x in rows["date"]]
+        n = len(dates)
+        K = np.empty(n); V = np.empty(n); V_held = np.empty(n); h = np.empty(n)
+        k_cur = e_cur = None
+        for i, day in enumerate(dates):
+            S = float(spot.loc[day])
+            if i == 0 or (day >= e_cur and i < n - 1):
+                if i > 0:   # value of the expiring contract at settlement
+                    v, _ = _bs(S, k_cur, max((e_cur - day).days / dpy, 1e-12), rate(day, 1e-6), sig, is_call, q)
+                    V_held[i] = float(v)
+                k_cur, e_cur = float(t.moneyness) * S, day + pd.Timedelta(days=int(t.days_to_expiry))
+                ttm = int(t.days_to_expiry) / dpy
+                v, dlt = _bs(S, k_cur, ttm, rate(day, ttm), sig, is_call, q)
+                V[i] = float(v)
+                if i == 0:
+                    V_held[i] = V[i]
+                fresh = True
+            elif (e_cur - day).days <= 0:   # expired on the final day: intrinsic, no delta
+                V[i] = V_held[i] = max(S - k_cur, 0.0) if is_call else max(k_cur - S, 0.0)
+                dlt, fresh = 0.0, False
+            else:
+                ttm = (e_cur - day).days / dpy
+                v, dlt = _bs(S, k_cur, ttm, rate(day, ttm), sig, is_call, q)
+                V[i] = V_held[i] = float(v)
+                fresh = False
+            K[i] = k_cur
+            h[i] = -s * float(dlt) * units if (every_n == 1 or i % every_n == 0 or fresh or i == 0) else h[i - 1]
+        S_arr = spot.reindex(pd.DatetimeIndex(dates)).to_numpy()
+        gross = np.r_[0.0, s * (V_held[1:] - V[:-1]) * units + h[:-1] * np.diff(S_arr)]
+        dcash = np.r_[0.0, h[:-1] * divs.reindex(pd.DatetimeIndex(dates[1:])).fillna(0.0).to_numpy()]
+        scale = max(1.0, float(np.max(np.abs(V * units))))
         worst = max(worst,
-                    float(np.max(np.abs(V * size - rows["option_mark_usd"].to_numpy()))) / scale,
-                    float(np.max(np.abs(h - rows["hedge_btc"].to_numpy()))),
-                    float(np.max(np.abs(gross - rows["gross_usd"].to_numpy()))) / scale)
-    return _check("R7 official scenario re-priced independently (marks, hedge, gross)", [worst], 1e-6,
-                  "own Black-Scholes, own FRED interpolation, raw spot; relative to the largest mark")
+                    float(np.max(np.abs(K - rows["contract_strike"].to_numpy()) / K)),
+                    float(np.max(np.abs(V * units - rows["option_mark_usd"].to_numpy()))) / scale,
+                    float(np.max(np.abs(h - rows["hedge_shares"].to_numpy()))) / units,
+                    float(np.max(np.abs(gross - rows["gross_usd"].to_numpy()))) / scale,
+                    float(np.max(np.abs(dcash - rows["dividend_usd"].to_numpy()))) / scale)
+    return _check("R7 official scenario replayed independently (rolls, marks, hedge, gross, dividends)",
+                  [worst], 1e-6, "own Black-Scholes-Merton, own FRED interpolation, raw spot and dividends; "
+                  "relative to the largest mark")

@@ -1,10 +1,10 @@
 """Realized-volatility estimators and their train/validation evaluation.
 
-Formulas are ported unchanged from the original run's scripts/vol_estimators.py.
+Formulas follow the cited papers; see the README for references.
 
 Two different questions are answered here, and they must not be confused:
 
-* `val_rmse` (the published selection metric) measures how closely each estimator tracks
+* `val_rmse` (the selection metric) measures how closely each estimator tracks
   the trailing 21-day close-to-close volatility *on the same dates*. It is a smoothness /
   agreement measure. close_to_close scores 0 by construction because it is the benchmark.
 * `forecast_rmse_val` (added diagnostic) measures how well each estimator, known at day t,
@@ -134,6 +134,7 @@ def evaluate_estimators(spot: pd.DataFrame, cfg: dict):
     fwd_rv = rv.shift(-window)
     fwd_ok = val & (df.index <= sd["validation_end"] - pd.Timedelta(days=window))
     ret_train, rv_train, rv_val = ret[train], rv[train], rv[val]
+    asset = str(cfg["underlying"]["symbol"]).upper()
 
     rows, trials = [], []
 
@@ -146,9 +147,9 @@ def evaluate_estimators(spot: pd.DataFrame, cfg: dict):
     def record(name, params, est_tr, est_va, est_fwd):
         tr, va = rmse(est_tr, rv_train), rmse(est_va, rv_val)
         fc = forecast_rmse(est_fwd)
-        cfg_hash = hashlib.sha256(json.dumps({"asset": "BTC-USD", "estimator": name, "params": params},
+        cfg_hash = hashlib.sha256(json.dumps({"asset": asset, "estimator": name, "params": params},
                                              sort_keys=True).encode()).hexdigest()[:12]
-        trials.append(f"asset=BTC-USD estimator={name} validation_evaluation trial_index={len(trials)} "
+        trials.append(f"asset={asset} estimator={name} validation_evaluation trial_index={len(trials)} "
                       f"config_sha256={cfg_hash} val_rmse={'nan' if np.isnan(va) else f'{va:.6f}'}")
         rows.append({"estimator": name, "params": json.dumps(params, sort_keys=True),
                      "train_rmse": tr, "val_rmse": va, "forecast_rmse_val": fc,

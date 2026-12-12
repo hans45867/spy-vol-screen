@@ -1,113 +1,120 @@
-# BTC Volatility Screen and Cost-Sensitivity Tool (WorkSwarm Skill)
+# SPY Volatility Screen and Cost-Sensitivity Tool (WorkSwarm Skill)
 
-`volarb` screens Deribit BTC options for implied volatility (IV) that diverges from a
+`volarb` screens listed SPY options for implied volatility (IV) that diverges from a
 realized-volatility benchmark, estimates what it would cost to trade each candidate, and
-runs a **scenario simulation** of delta-hedged positions to show how costs, financing and
-BTC jumps change the outcome. Every number in the report is produced by deterministic code
-and re-derived by an independent check module.
+replays the flagged trades as a **delta-hedged scenario** to show how costs, dividends,
+financing and market jumps change the outcome. Every number in the report is produced by
+deterministic code and re-derived by an independent check module.
 
-> **What the results do and do not show.** The project is a screening and cost-sensitivity
-> tool, not evidence of a profitable arbitrage. The published run finds no IV divergence
-> that is significant after multiple-testing correction, and its scenario P&L is negative
-> after costs and financing. See [Financial scope](#financial-scope) and
-> [docs/ERRATA_volarb_20261118.md](docs/ERRATA_volarb_20261118.md).
+> **What the results do and do not show.** This is a screening and cost-sensitivity tool
+> for learning and research. It is not a source of trading signals and not evidence of
+> arbitrage. The scenario P&L holds each option at its snapshot IV, so it mostly reflects
+> the IV level on the snapshot date. The generated note says how far that level was from
+> the test window's. See [Financial scope](#financial-scope).
 
 **Finance user, task, and supported scope:**
-A desk quant or student who wants to (1) rank Deribit BTC options by how far their mark IV
-sits from a realized-volatility benchmark, (2) see how much of that gap survives spreads,
-hedging costs, commission and impact, and (3) see how a delta-hedged book of the flagged
-contracts would have behaved along the realized BTC path under stated assumptions. Scope:
-Deribit BTC options (European), BTC-USD daily spot, ^VIX (cost regime) and US Treasury
-rates. Equity and FX options are out of scope (the original run found no usable equity
-quotes and no FX option source).
+A student or desk quant who wants to (1) rank SPY options by how far their implied vol sits
+from a realized-volatility benchmark, (2) see how much of that gap survives bid-ask spreads,
+hedging costs, borrow fees and commissions, and (3) see how a delta-hedged book of the
+flagged trades would have behaved along the realized SPY path under stated assumptions.
+Scope: listed SPY options (American, 100 shares per contract), SPY daily prices and
+dividends, ^VIX (cost regime) and US Treasury rates. The symbol and contract multiplier are
+configuration values, but only SPY is tested and documented.
 
 **Required software/model access and tested versions:**
-- Python 3.10 or later; verified on Python 3.12.4 in a fresh virtual environment.
+- Python 3.10 or later; verified on Python 3.12.4.
 - Packages pinned in [`requirements.txt`](requirements.txt): numpy 1.26.4, pandas 2.2.2,
   scipy 1.13.1, PyYAML 6.0.3, openpyxl 3.1.2, arch 9.0.0, requests 2.34.2, yfinance 1.3.0,
   pytest 7.4.4.
 - No API keys. Network access is needed only for `volarb fetch`; the example runs offline.
 - WorkSwarm (openJiuwen) is needed only to run the agent skill in
-  [`skills/btc-vol-scanner-skill`](skills/btc-vol-scanner-skill/SKILL.md); the package runs
+  [`skills/spy-vol-scanner-skill`](skills/spy-vol-scanner-skill/SKILL.md); the package runs
   without it.
 
 **Input files/fields, units, sources, and data-access instructions:**
 
 | config key (`data.files`) | default file | source and format | fields used |
 |---|---|---|---|
-| `btc_spot` | `yf_spot_BTC_USD.csv` | Yahoo Finance `BTC-USD`, daily | Date (UTC), Open, High, Low, Close, Volume (USD) |
-| `vix` | `yf_spot_vix_VIX.csv` | Yahoo Finance `^VIX`, daily | Date, Close (index points) |
+| `spot` | `yf_SPY.csv` | Yahoo Finance `SPY`, daily, `auto_adjust=False` | Date (New York), Open, High, Low, Close (USD), Volume (shares) |
+| `dividends` | `yf_SPY_dividends.csv` | Yahoo Finance `SPY` dividends | Date (ex-dividend date), Dividends (USD per share) |
+| `vix` | `yf_VIX.csv` | Yahoo Finance `^VIX`, daily | Date, Close (index points) |
 | `rate_3m` | `fred_DGS3MO.csv` | FRED DGS3MO CSV | observation_date, value (percent) |
 | `rate_1y` | `fred_DGS1.csv` | FRED DGS1 CSV | observation_date, value (percent) |
-| `book_summary` | `deribit_get_book_summary_by_currency_BTC_option.json` | Deribit `public/get_book_summary_by_currency?currency=BTC&kind=option` | instrument_name, mark_iv (%), bid_price/ask_price (BTC), open_interest, volume, creation_timestamp (ms) |
-| `instruments` | `deribit_get_instruments_BTC_option_false_1000.json` | Deribit `public/get_instruments?currency=BTC&kind=option&expired=false` | instrument_name, creation_timestamp (listing, ms), strike, option_type |
-| — | `snapshot_meta.json` | written by `volarb fetch` | `book_summary_fetched_at_utc` (or set `data.snapshot_time_utc`) |
+| `option_chain` | `yf_SPY_option_chain.csv` | Yahoo Finance option chain, every expiry within `scan.min/max_days_to_expiry`, calls and puts in one CSV | contractSymbol (OCC, e.g. `SPY250620P00460000`), lastTradeDate (UTC), strike, bid/ask (USD per share), volume, openInterest, impliedVolatility (vendor's, diagnostic only) |
+| — | `snapshot_meta.json` | written by `volarb fetch` | `option_chain_fetched_at_utc` (or set `data.snapshot_time_utc`) |
 
 `volarb fetch --config <cfg> --data-dir <dir>` downloads all of these and writes
-`fetch_log.jsonl` with a SHA-256 per file. All paths in a config are relative to the config
-file, and `--data-dir` / `--out` override them, so nothing depends on where the repository
-is checked out.
+`fetch_log.jsonl` with a SHA-256 per file. **Fetch during US market hours**: outside them
+Yahoo often shows zero bids, and the run then stops with a clear error. All paths in a
+config are relative to the config file, and `--data-dir` / `--out` override them.
 
 **How to start (exact command or skill invocation):**
 
 ```bash
-git clone https://github.com/notificationinfastructure-prog/btc-vol-arbitrage-scanner.git
-cd btc-vol-arbitrage-scanner
+git clone https://github.com/notificationinfastructure-prog/spy-vol-screen.git
+cd spy-vol-screen
 python -m venv .venv
 source .venv/bin/activate            # Windows: .venv\Scripts\activate
 pip install -r requirements.txt
 pip install -e .
 
 volarb run --config config/example_synthetic.yaml        # offline example, about 20 s
-pytest                                                   # 63 tests
+pytest                                                   # 92 tests
 
-# live data (a new snapshot, so new results):
-volarb fetch --config config/published_run_volarb_20261118.yaml --data-dir data/live
-volarb run   --config config/published_run_volarb_20261118.yaml --data-dir data/live --out runs/live
+# live data (a new snapshot, so new results). First edit config/spy_live.yaml so that
+# test_end is on or before the last full trading day before you fetch.
+volarb fetch --config config/spy_live.yaml --data-dir data/live
+volarb run   --config config/spy_live.yaml --data-dir data/live --out runs/live
 ```
 
 `python -m volarb ...` works the same as `volarb ...`. Exit codes: 0 success, 2 required
 data missing or unusable, 3 an independent check failed, 4 configuration error.
 
-As a WorkSwarm skill: copy `skills/btc-vol-scanner-skill` into your WorkSwarm `skills/`
-directory and invoke `btc-vol-arbitrage-scanner`. The agent asks for explicit approval at
-Gate A (before `volarb fetch`) and Gate B (after `volarb calibrate`, before the screen).
+As a WorkSwarm skill: copy `skills/spy-vol-scanner-skill` into your WorkSwarm `skills/`
+directory and invoke `spy-vol-screen`. The agent asks for explicit approval at Gate A
+(before `volarb fetch`) and Gate B (after `volarb calibrate`, before the screen).
 
 **One small example and its expected checks:**
-[`examples/synthetic/data`](examples/synthetic/data) holds a fixed synthetic dataset
-(BTC-like spot 2021-2024 with jumps and volatility clustering, VIX, rates, and a 72-option
-Deribit-format snapshot dated 2024-12-31). It is generated by
-`python examples/synthetic/make_synthetic_data.py` with a fixed seed; a test checks that the
-generator reproduces the committed files. `volarb run --config config/example_synthetic.yaml`
-writes `runs/example_synthetic/` and should report:
+[`examples/synthetic/data`](examples/synthetic/data) holds a fixed synthetic dataset: a
+SPY-like price path for 2019-2024 (about 16% volatility with clustering, occasional negative
+jumps, quarterly ex-dividend drops), its dividends, VIX, Treasury rates, and a 130-contract
+option chain in Yahoo's format with an equity-index skew, captured 2024-12-31 at 10:00 New
+York time. `python examples/synthetic/make_synthetic_data.py` regenerates it from a fixed
+seed, and a test checks that the regenerated files match the committed ones. The data
+are invented and say nothing about real markets.
+`volarb run --config config/example_synthetic.yaml` writes `runs/example_synthetic/` and
+should report:
 
 | quantity | expected |
 |---|---|
-| fair vol | 0.440740 |
-| screened / tickets | 25 / 25 (24 short vol, 1 long vol) |
+| fair vol / dividend yield | 0.140366 / 0.013324 |
+| screened / candidates / tickets | 25 / 22 / 22 (17 short vol, 5 long vol) |
 | significant after BH-FDR at 5% | 0 |
-| official scenario net USD | -7,796.97 (gross -8,846.51, interest +3,166.25, costs 2,116.71) |
-| frictionless / 3x costs / weekly hedge net USD | -5,649.85 / -12,091.21 / -9,402.33 |
-| jump days | 16, contributing -9,829.45 USD |
-| independent checks | 10 of 10 PASS |
+| official scenario net USD | 1,779.41 (gross -1,067.12, dividends -465.00, interest +5,318.53, costs 2,007.01; 52 rolls) |
+| frictionless / 3x costs / weekly hedge net USD | 3,813.68 / -2,289.13 / -10,007.52 |
+| jump days | 3, contributing -3,723.83 USD |
+| VIX at snapshot / test-window mean | 17.89 / 15.52 (the note warns that short-vol P&L is likely overstated) |
+| independent checks | 12 of 12 PASS |
 
 The full set is in [`examples/synthetic/expected/key_numbers.json`](examples/synthetic/expected/key_numbers.json),
 and `tests/test_example_end_to_end.py` compares a fresh run against it. The tests also cover
-pricing (textbook values, put-call parity, IV round trip, tree and Monte-Carlo convergence),
-cost accounting (sign convention, per-row identity, spread/hedge/commission/impact formulas,
-frictionless and 3x scenarios) and required-data failures (missing or empty BTC inputs,
-truncated or gappy spot history, unknown snapshot time, Deribit down or empty), each of which
-stops the run with `RequiredDataError` and exit code 2.
+pricing (textbook values, put-call parity with and without dividends, IV round trip, tree and
+Monte-Carlo convergence, American early exercise), cost accounting (sign convention, per-row
+identity, spread/hedge/borrow/commission/impact formulas, contract multiplier, dividend cash,
+rolling settlement, frictionless and 3x scenarios) and required-data failures (missing or empty
+inputs, a chain for another underlying, a chain with no two-sided quotes, truncated or gappy
+spot history, unknown snapshot time, Yahoo unavailable), each of which stops the run with
+`RequiredDataError` and exit code 2.
 
 **Output files and what they mean:** (in the run's output directory)
 
 | file | content |
 |---|---|
-| `analytical_note.md` | generated narrative; interpretive sentences are chosen from the signs of the numbers |
+| `analytical_note.md` | generated narrative; interpretive sentences are chosen from the numbers |
 | `arb_report.xlsx` | Overview, Estimators, Screen_Universe, Tickets, Cost_Sensitivity, Per_Ticket_Scenarios, Portfolio_Daily_Official, Jump_Days, Jump_Decomposition, Independent_Checks, Data_Lineage |
 | `estimators.csv`, `n_trials.log`, `frozen_params.json` | train/validation evidence, the trial count, the parameters frozen before the screen |
-| `fair_vol.json`, `screen_universe.csv`, `scan_facts.json`, `tickets.csv` | benchmark, every screened option with divergence, z, BH q, costs and net edge; the tickets |
-| `scenario_daily.csv`, `per_ticket.csv`, `portfolio_daily_official.csv`, `cost_sensitivity.csv` | scenario P&L by ticket and day, by ticket, by day, and per scenario |
+| `fair_vol.json`, `screen_universe.csv`, `scan_facts.json`, `tickets.csv` | benchmark and dividend yield; every screened contract with IV, divergence, z, BH q, costs and net edge; filter counts; the tickets |
+| `scenario_daily.csv`, `per_ticket.csv`, `portfolio_daily_official.csv`, `cost_sensitivity.csv` | scenario P&L by ticket and day (including the rolling contract's strike and expiry), by ticket, by day, and per scenario |
 | `jump_days.csv` | jump days and their P&L |
 | `checks.json` | independent recomputation results |
 | `data_manifest.json`, `summary.json` | input hashes, versions, snapshot time; key numbers |
@@ -115,97 +122,89 @@ stops the run with `RequiredDataError` and exit code 2.
 **How to verify/reproduce the important result:**
 - `volarb check --config <cfg> --out <run dir>` re-runs the independent module
   [`src/volarb/recompute.py`](src/volarb/recompute.py) against an output directory. It does
-  not import the pipeline's estimator, scan or simulation code; it re-derives fair vol from
-  the raw spot file, the divergences, z-scores, BH q-values and costs, the P&L identity on
-  every row, scenario totals, and re-prices every official-scenario mark, hedge and gross
-  P&L with its own Black-Scholes and rate interpolation.
-- The published run: with the original cached payloads (not redistributed; see below),
-  `volarb run --config config/published_run_volarb_20261118.yaml --data-dir <payloads>`
-  reproduces the published screen exactly (same 25 tickets, order and entry dates; z and
-  q within 4e-12) and the corrected scenario baseline (net -9,634.28 USD, all 327 daily
-  values within 5e-9 of the certified corrected engine). Its outputs are in
-  [`outputs/volarb_20261118_corrected`](outputs/volarb_20261118_corrected).
+  not import the pipeline's estimator, scan or simulation code. From the raw files it
+  re-derives the dividend yield, fair vol, every contract's IV from its bid/ask mid (its own
+  Black-Scholes-Merton and a bisection root finder), the divergences, z-scores, BH q-values
+  and costs, the P&L identity on every row, scenario totals, and replays every
+  official-scenario ticket (roll schedule, marks, hedge, gross P&L and dividend cash).
+- The synthetic example is the exact reproduction path. A live run uses a new snapshot and
+  gives new results; keep the fetched directory (its `fetch_log.jsonl` has every file's hash)
+  to reproduce that run later.
 
 **Financial scope:**
-- **Screen.** Fair vol is a single number per run (a 50/50 blend of EWMA and Yang-Zhang
-  realized vol). It has no smile or term structure, so skew shows up as divergence. The
-  z-scores rank options against each other on one snapshot; they do not test whether any
-  option is mispriced.
-- **Scenario simulation, not a backtest.** The contracts and their IV come from one
-  snapshot taken after the simulated period. Each position is assumed entered on the day
-  Deribit listed the contract, marked daily at a constant IV equal to the snapshot mark IV,
-  delta-hedged in spot and closed at the end of the test window. No historical option
-  prices are used and a trader on the entry date could not have known the selection. The
-  output shows how the flagged positions would have behaved along the realized BTC path
-  under these assumptions, and how much costs and financing take. It is not a causal
-  historical trading backtest.
+- **Screen.** IV is computed from each contract's bid/ask mid with Black-Scholes-Merton,
+  the Treasury rate for its expiry and the trailing 12-month dividend yield. SPY options
+  are American, so this is a European-equivalent IV. Only out-of-the-money contracts are
+  screened by default, which keeps the early-exercise premium small. The note reports its
+  size, measured on a binomial tree. Fair vol is a single number per run (a 50/50 blend of
+  EWMA and Yang-Zhang realized vol). It has no smile or term structure, so the index skew
+  shows up as divergence, and the most extreme z-scores are usually low-strike puts. The
+  z-scores rank contracts against each other on one snapshot. They do not test whether any
+  contract is mispriced.
+- **Scenario replay, not a backtest.** Yahoo gives one current snapshot and no listing
+  dates. Each ticket is therefore replayed across the test window as the same trade
+  repeated back to back:
+  - Each contract has the ticket's moneyness (strike/spot) and days to expiry, and is
+    struck at moneyness × spot on the day it opens.
+  - It is marked daily at the snapshot IV and delta-hedged in SPY shares.
+  - It settles at intrinsic value on the first trading day on or after expiry and is
+    replaced at once. The contract open on `test_end` is closed at model value.
+
+  The hedge receives, or if short pays, the actual cash dividends. A short hedge pays a
+  borrow fee, and cash earns or pays the 3-month Treasury rate. The trades were chosen from
+  a snapshot taken after the simulated period, and the IV is held at its snapshot level, so
+  the output shows how such trades would have behaved along the realized SPY path under
+  these assumptions. It is not a causal historical trading backtest.
 - **Consistency checks are not predictive evidence.** Black-Scholes inversion returning the
   input vol, and trees/Monte-Carlo agreeing with Black-Scholes, show the pricing code is
-  internally consistent. The published estimator selection metric (agreement with trailing
-  realized vol on the same day) is also not a forecast test. The run now also reports
-  `forecast_rmse_val`, the error in predicting the next 21 days of realized vol on the
-  validation window: about 14 vol points for every estimator in the published data, larger
-  than the average IV-minus-fair-vol gap the screen acts on (9.75 vol points).
+  internally consistent. The estimator selection metric (agreement with trailing realized
+  vol on the same day) is also not a forecast test. `forecast_rmse_val` reports the error in
+  predicting the next 21 days of realized vol on the validation window.
 
 **Known failures and limitations:**
-- Deribit's public API gives only a current snapshot; BTC option history before the
-  earliest listing (2025-12-25 in the published run) is unavailable, which is why the P&L is
-  a scenario simulation.
-- Annualization: daily vol is annualized with 252 days (as published) while option time uses
-  365-day years and BTC trades every day. With 365 days the mean divergence falls from 9.75
-  to 2.06 vol points, 17 of 26 tickets become long vol, and the official scenario turns
-  from -9,634 to +7,838 USD, mostly through interest. Reported as a sensitivity in
-  [`outputs/volarb_20261118_sensitivity_ann365`](outputs/volarb_20261118_sensitivity_ann365),
-  not adopted, because changing a convention after seeing test-window results would be tuning.
-- Financing: cash earns or pays US Treasury rates and short BTC hedges pay no borrow fee.
-  In the published run interest (-6,568 USD) is larger than gross trading P&L (+2,884 USD).
-- Commission uses a US-listed-option figure (0.65 USD per contract per side); Deribit fees
-  differ. Exchange, custody and counterparty risk are not modelled. Dividends are zero.
-- A fresh `volarb fetch` gives a new snapshot and therefore new results; the published
-  snapshot cannot be downloaded again.
+- **Constant IV.** Every replayed contract is priced at its snapshot IV for the whole window,
+  so the P&L depends heavily on whether the snapshot was calm or stressed. The note compares
+  VIX at the snapshot with its test-window average and says which way the bias likely runs.
+  Vega P&L is absent.
+- **Quotes.** Yahoo's chain is delayed, and bid, ask and the spot close are not
+  synchronised. Outside US market hours bids are often zero, and the fetch is then unusable.
+- **American exercise.** Marks and IVs are European-equivalent and early exercise is not
+  simulated. In-the-money contracts are excluded by default for this reason.
+- **Dividends.** Pricing uses one continuous yield, while the hedge receives the discrete
+  dividends actually paid. Realized vol uses the unadjusted close, so the four ex-dividend
+  drops a year (about 0.3% each) are counted as price moves.
+- **Costs.** By default 50% of the quoted spread is paid per round trip in normal markets
+  and 100% in stress. Hedges cost 1 bps one way (3 bps in stress), borrow is 30 bps a year,
+  and commission is $0.65 per contract per side. Exercise and assignment fees and margin
+  are not modelled.
+- **No listing dates.** The replay uses synthetic strikes of the same moneyness, not the
+  listed contract, so it cannot say what that specific contract would have done.
 
 **Repository layout:**
 
 | path | content |
 |---|---|
 | `src/volarb/` | the implementation: `fetch`, `data`, `vol_estimators`, `pricing`, `scan`, `simulate`, `recompute`, `report`, `pipeline`, `cli` |
-| `config/` | `example_synthetic.yaml`, `published_run_volarb_20261118.yaml`, `sensitivity_annualization_365.yaml` |
+| `config/` | `example_synthetic.yaml` (offline example), `spy_live.yaml` (live template) |
 | `examples/synthetic/` | generator, fixed dataset, expected key numbers |
 | `tests/` | pricing, cost accounting, required-data failures, end-to-end example |
-| `outputs/` | corrected published run, the annualization sensitivity, and the as-published files (archive) |
-| `provenance/` | the original scripts named in the published report, with machine paths made portable |
-| `docs/ERRATA_volarb_20261118.md` | what changed relative to the published note and why |
-| `skills/btc-vol-scanner-skill/` | the WorkSwarm skill definition |
-
-Programs named in the published report and where they now live:
-
-| published report stage | original script (`provenance/`) | implementation |
-|---|---|---|
-| N2 data fetch | `fetch_phase_a.py`, `fetch_deribit_phase_a.py`, `consolidate_phase_a.py` | `volarb.fetch`, `volarb.data` |
-| N3 estimator evidence | `vol_estimators.py` | `volarb.vol_estimators` |
-| N4 pricing models | `pricing_models.py`, `calibrate_pricing_models.py`, `probe_vol_consistency.py` | `volarb.pricing`, checks in `volarb.scan.fair_vol_surface` |
-| N5 fair-vol surface | `fair_vol_surface.py` | `volarb.vol_estimators.fair_vol_at`, `volarb.scan` |
-| N6 scan, FDR, tickets | `scan_iv_fair.py` | `volarb.scan` |
-| N7 P&L and cost sensitivity | `backtest_engine.py` (published, sign defect), `cost_sensitivity.py`; corrected `backtest_engine_v3.py` | `volarb.simulate` |
-| N8 independent review | `reviewer_recompute.py` and other `reviewer_*.py` | `volarb.recompute` |
-
-The cached raw payloads of the published run (Yahoo Finance, Deribit) are not
-redistributed; the synthetic example is the reproducible path.
+| `skills/spy-vol-scanner-skill/` | the WorkSwarm skill definition |
 
 **Reused work, AI assistance, license, and attribution:**
-- Built for the HKUST Finance x AI WorkSwarm final project.
+- Built for the HKUST Finance x AI WorkSwarm final project. This community version adapts
+  the original Deribit BTC tool to SPY options. The BTC version, with its published run,
+  corrections and outputs, is at
+  [btc-vol-arbitrage-scanner](https://github.com/notificationinfastructure-prog/btc-vol-arbitrage-scanner).
 - AI assistance: DeepSeek was used for code generation and prompt refinement in the
-  original run; Claude (Anthropic) assisted with the December 2026 revision (packaging,
-  tests, synthetic example, independent checks and the corrections in the errata).
+  original run; Claude (Anthropic) assisted with the December 2026 revisions (packaging,
+  tests, synthetic examples, independent checks and the SPY adaptation).
 - Methods: Yang and Zhang (2000) volatility estimator; Benjamini and Hochberg (1995) FDR;
-  Bailey and Lopez de Prado (2014) deflated Sharpe ratio; Black-Scholes, Cox-Ross-Rubinstein
-  and Boyle trees.
-- Data: Deribit public API, Yahoo Finance via `yfinance`, FRED (Federal Reserve Bank of
-  St. Louis). Check each provider's terms before redistributing data.
+  Bailey and Lopez de Prado (2014) deflated Sharpe ratio; Black-Scholes-Merton,
+  Cox-Ross-Rubinstein and Boyle trees.
+- Data: Yahoo Finance via `yfinance`, FRED (Federal Reserve Bank of St. Louis). Check each
+  provider's terms before redistributing data; fetched data are not committed.
 - Licensed under the MIT License; see [LICENSE](LICENSE).
 
 **openJiuwen GitHub link; public project version:**
 - openJiuwen repo: https://github.com/openJiuwen-ai/jiuwenswarm
-- Project version: `volarb` 1.0.0, commit
-  [`d896892f27b37d1e522bd7defa57c5dc8ed01fa3`](https://github.com/notificationinfastructure-prog/btc-vol-arbitrage-scanner/commit/d896892f27b37d1e522bd7defa57c5dc8ed01fa3).
-  Later commits change only this line.
+- Project version: `volarb` 2.0.0 (SPY community version).

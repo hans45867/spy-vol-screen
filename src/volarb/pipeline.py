@@ -18,13 +18,13 @@ import pandas as pd
 
 from . import __version__
 from .config import split_dates
-from .data import Dataset, load_dataset
+from .data import Dataset, dividend_yield, load_dataset
 from .errors import CheckFailedError, ConfigError
 from .recompute import run_checks
 from .report import write_reports
 from .scan import fair_vol_surface, quote_table, run_scan, screen_universe
-from .simulate import (Market, daily_metrics, deflated_sharpe, jump_decomposition, portfolio_daily,
-                       run_scenarios)
+from .simulate import (PNL_COLUMNS, Market, daily_metrics, deflated_sharpe, jump_decomposition,
+                       portfolio_daily, run_scenarios)
 from .vol_estimators import evaluate_estimators, fair_vol_at
 
 
@@ -50,7 +50,7 @@ def calibrate(cfg: dict, ds: Dataset, out: Path) -> dict:
     (out / "n_trials.log").write_text("\n".join(trials) + f"\nn_trials_total={len(trials)}\n", encoding="utf-8")
     frozen = {
         "run_id": cfg["run_id"], "config_sha256": cfg["_config_sha256"],
-        "btc_spot_sha256": ds.files["btc_spot"]["sha256"],
+        "spot_sha256": ds.files["spot"]["sha256"],
         "calibration_input_last_date": str(ds.spot.index[ds.spot.index < split_dates(cfg)["test_start"]].max().date()),
         "ewma_lambda": lam, "yang_zhang_window": int(cfg["volatility"]["window"]),
         "yang_zhang_k": float(cfg["volatility"]["yang_zhang_k"]),
@@ -73,7 +73,7 @@ def run(cfg: dict, check: bool = True) -> dict:
     prior_path = out / "frozen_params.json"
     prior = json.loads(prior_path.read_text(encoding="utf-8")) if prior_path.exists() else None
     if prior and (prior.get("config_sha256") != cfg["_config_sha256"]
-                  or prior.get("btc_spot_sha256") != ds.files["btc_spot"]["sha256"]):
+                  or prior.get("spot_sha256") != ds.files["spot"]["sha256"]):
         raise ConfigError(f"{prior_path} was frozen for a different config or spot file; use a new "
                           "output directory, or re-run `volarb calibrate` and approve it again")
     frozen = calibrate(cfg, ds, out)
@@ -83,20 +83,26 @@ def run(cfg: dict, check: bool = True) -> dict:
     # --- screen ------------------------------------------------------------------------
     vd = ds.valuation_date
     fair = fair_vol_at(ds.spot, vd, frozen["ewma_lambda"], cfg)
+    q, q_source = dividend_yield(ds, cfg, fair["spot"], vd)
+    fair.update({"dividend_yield": q, "dividend_yield_source": q_source, "symbol": ds.symbol})
     write_json(out / "fair_vol.json", fair)
     quotes = quote_table(ds)
-    universe = screen_universe(quotes, cfg)
+    universe = screen_universe(quotes, cfg, fair["spot"], vd)
     surface = fair_vol_surface(ds, universe, fair, cfg)
     scored, tickets, facts = run_scan(ds, quotes, surface, cfg)
     _csv(scored, out / "screen_universe.csv")
     _csv(tickets, out / "tickets.csv")
     facts.update({"quotes_n": int(len(quotes)), "two_sided_n": int(quotes["mid"].notna().sum()),
+                  "filtered_n": int(len(universe)), "iv_unavailable_n": int(len(universe) - len(surface)),
                   "snapshot_time_utc": ds.snapshot_time.isoformat(), "valuation_date": fair["valuation_date"]})
     if not surface.empty:
         facts["pricing_consistency_max_abs_vol_pts"] = {
             c: float(surface[c].abs().max()) for c in
             ("inversion_error_vol_pts", "binomial_iv_diff_vol_pts", "trinomial_iv_diff_vol_pts",
              "mc_iv_diff_vol_pts")}
+        facts["american_premium_vol_pts"] = {
+            "median": float(surface["american_iv_diff_vol_pts"].median()),
+            "max": float(surface["american_iv_diff_vol_pts"].max())}
     write_json(out / "scan_facts.json", facts)
 
     # --- scenario simulation -------------------------------------------------------------
@@ -105,12 +111,11 @@ def run(cfg: dict, check: bool = True) -> dict:
     scen_rows, per_ticket, jump = [], pd.DataFrame(), {}
     skipped = []
     if len(tickets):
-        mkt = Market(ds, cfg, quotes)
+        mkt = Market(ds, cfg, quotes, q)
         daily, skipped = run_scenarios(tickets, mkt, cfg, sd["test_end"])
         _csv(daily, out / "scenario_daily.csv")
         per_ticket = daily.groupby(["scenario", "ticket_id", "instrument", "side"], sort=False)[
-            ["gross_usd", "interest_usd", "option_spread_usd", "hedge_cost_usd", "impact_usd",
-             "commission_usd", "costs_usd", "net_usd"]].sum().reset_index()
+            PNL_COLUMNS].sum().reset_index()
         _csv(per_ticket, out / "per_ticket.csv")
         for name in cfg["simulation"]["scenarios"]:
             pdly = portfolio_daily(daily, name)
@@ -120,11 +125,11 @@ def run(cfg: dict, check: bool = True) -> dict:
                 _csv(pdly.reset_index(), out / "portfolio_daily_official.csv")
             m = daily_metrics(pdly["net_usd"], ann)
             row = {"scenario": name, "tickets": int(daily.loc[daily["scenario"] == name, "ticket_id"].nunique()),
-                   "days": int(len(pdly)), "rebalances": int(pdly["rebalances"].sum())}
-            for c in ["gross_usd", "interest_usd", "option_spread_usd", "hedge_cost_usd", "impact_usd",
-                      "commission_usd", "costs_usd", "net_usd"]:
+                   "days": int(len(pdly)), "rebalances": int(pdly["rebalances"].sum()),
+                   "rolls": int(pdly["rolls"].sum())}
+            for c in PNL_COLUMNS:
                 row[c] = float(pdly[c].sum())
-            row["net_at_zero_interest_usd"] = row["gross_usd"] - row["costs_usd"]
+            row["net_at_zero_interest_usd"] = row["gross_usd"] + row["dividend_usd"] - row["costs_usd"]
             row["costs_pct_of_abs_gross"] = 100 * row["costs_usd"] / abs(row["gross_usd"]) if row["gross_usd"] else np.nan
             row.update({k: m.get(k) for k in ("sharpe_ann", "max_drawdown_usd", "var95_usd", "cvar95_usd",
                                               "skewness", "excess_kurtosis")})
@@ -139,7 +144,7 @@ def run(cfg: dict, check: bool = True) -> dict:
     _csv(sens, out / "cost_sensitivity.csv")
 
     manifest = {
-        "run_id": cfg["run_id"], "volarb_version": __version__, "python": platform.python_version(),
+        "run_id": cfg["run_id"], "symbol": ds.symbol, "volarb_version": __version__, "python": platform.python_version(),
         "numpy": np.__version__, "pandas": pd.__version__,
         "config_file": Path(cfg["_config_path"]).name, "config_sha256": cfg["_config_sha256"],
         "snapshot_time_utc": ds.snapshot_time.isoformat(), "valuation_date": fair["valuation_date"],
@@ -147,8 +152,12 @@ def run(cfg: dict, check: bool = True) -> dict:
     }
     write_json(out / "data_manifest.json", manifest)
 
+    vix_test = ds.vix[(ds.vix.index >= sd["test_start"]) & (ds.vix.index <= sd["test_end"])]
+    iv_level = {"vix_snapshot": facts.get("vix_close"),
+                "vix_test_mean": float(vix_test.mean()) if len(vix_test) else None}
     summary = {
         "run_id": cfg["run_id"], "fair_vol": fair, "ewma_lambda": frozen["ewma_lambda"],
+        "iv_level": iv_level,
         "n_trials": n_trials, "scan": facts,
         "tickets": tickets["ticket_id"].tolist() if len(tickets) else [],
         "skipped_tickets": skipped,

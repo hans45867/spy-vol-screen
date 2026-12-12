@@ -1,5 +1,6 @@
 {
-  "book_summary_fetched_at_utc": "2024-12-31T12:00:00+00:00",
+  "option_chain_fetched_at_utc": "2024-12-31T15:00:00+00:00",
+  "symbol": "SPY",
   "synthetic": true,
-  "seed": 20261208
+  "seed": 20261247
 }

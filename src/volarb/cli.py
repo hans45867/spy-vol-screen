@@ -15,7 +15,7 @@ from .errors import VolarbError
 
 
 def main(argv=None) -> int:
-    ap = argparse.ArgumentParser(prog="volarb", description="BTC option volatility screen, cost "
+    ap = argparse.ArgumentParser(prog="volarb", description="SPY option volatility screen, cost "
                                  "sensitivity and scenario simulation.")
     sub = ap.add_subparsers(dest="cmd", required=True)
     for name, help_ in (("fetch", "download live inputs into a data directory"),

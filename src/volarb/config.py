@@ -18,34 +18,42 @@ from .errors import ConfigError
 DEFAULTS: dict = {
     "run_id": "volarb_run",
     "output_dir": "runs/volarb_run",
+    "underlying": {
+        "symbol": "SPY",
+        # Shares per listed option contract.
+        "contract_multiplier": 100,
+        # Continuous dividend yield used in option pricing. null -> trailing 12-month cash
+        # dividends / spot at the valuation date, computed from the dividends file.
+        "dividend_yield": None,
+    },
     "data": {
         "dir": "data",
         "files": {
-            "btc_spot": "yf_spot_BTC_USD.csv",
-            "vix": "yf_spot_vix_VIX.csv",
+            "spot": "yf_SPY.csv",
+            "dividends": "yf_SPY_dividends.csv",
+            "vix": "yf_VIX.csv",
             "rate_3m": "fred_DGS3MO.csv",
             "rate_1y": "fred_DGS1.csv",
-            "book_summary": "deribit_get_book_summary_by_currency_BTC_option.json",
-            "instruments": "deribit_get_instruments_BTC_option_false_1000.json",
+            "option_chain": "yf_SPY_option_chain.csv",
         },
-        # UTC time the Deribit book summary was captured. null -> read snapshot_meta.json.
+        # UTC time the option chain was captured. null -> read snapshot_meta.json.
         "snapshot_time_utc": None,
         # Spot history may start at most this many days after train_start.
         "max_start_gap_days": 7,
     },
     "time_split": {
-        "train_start": "2020-01-01",
-        "train_end": "2022-12-31",
-        "validation_start": "2023-01-01",
-        "validation_end": "2024-06-30",
-        "test_start": "2025-01-01",
-        "test_end": "2026-11-16",
+        "train_start": "2015-01-01",
+        "train_end": "2019-12-31",
+        "validation_start": "2020-01-01",
+        "validation_end": "2022-12-31",
+        "test_start": "2025-06-02",
+        "test_end": "2026-12-04",
     },
     "volatility": {
         "window": 21,
         "yang_zhang_k": 0.34,
-        # Trading days used to annualize daily volatility. The published run used 252
-        # even though BTC trades every calendar day (see README, "Known limitations").
+        # Trading days used to annualize daily volatility. SPY trades about 252 days a year,
+        # so this matches the data; option time to expiry uses calendar days / 365.
         "annualization_days": 252,
         "ewma_lambda_grid": {"start": 0.85, "stop": 0.995, "step": 0.005},
         "candidates": ["close_to_close", "parkinson", "garman_klass", "yang_zhang", "ewma", "garch"],
@@ -57,30 +65,42 @@ DEFAULTS: dict = {
         "max_spread_pct_of_mid": 0.15,
         "min_open_interest": 500.0,
         "min_volume": 100.0,
+        "min_days_to_expiry": 7,
+        "max_days_to_expiry": 400,
+        "moneyness_min": 0.80,          # strike / spot
+        "moneyness_max": 1.20,
+        # Keep out-of-the-money contracts only (calls with K >= S, puts with K <= S): the
+        # early-exercise premium of in-the-money American options distorts a European IV.
+        "otm_only": True,
         "divergence_z_threshold": 2.0,
         "min_abs_divergence_vol_pts": 3.0,
         "fdr_alpha": 0.05,
         "size_contracts": 1,
+        # Only the top-ranked candidates become tickets for the scenario simulation.
+        "max_tickets": 25,
         "delta_bucket_edges": [0.0, 0.10, 0.25, 0.50, 0.75, 0.90, 1.0],
     },
     "costs": {
         "vix_stress_threshold": 25.0,
         "spread_pctile_stress_threshold": 90.0,
-        "option_spread_fraction": {"normal": 0.03, "stress": 0.08},
-        "hedge_bps_one_way": {"normal": 10.0, "stress": 25.0},
+        # Share of the quoted bid-ask spread paid per round trip (half on entry, half on exit).
+        "option_spread_fraction": {"normal": 0.5, "stress": 1.0},
+        "hedge_bps_one_way": {"normal": 1.0, "stress": 3.0},
         "commission_per_contract_side": 0.65,
+        # Annual fee on the notional of a short share hedge.
+        "borrow_bps_annual": 30.0,
         "impact": {"base_bps": 10.0, "exponent": 0.6, "adv_threshold": 0.05,
                    "stress_multiplier": 3.0, "adv_window": 21},
     },
     "simulation": {
         "days_per_year": 365.0,
         "sharpe_annualization": 252.0,
-        "jump": {"window": 21, "sigma_multiple": 2.0, "min_abs_return": 0.05},
+        "jump": {"window": 21, "sigma_multiple": 2.0, "min_abs_return": 0.02},
         "scenarios": {
             "official": {},
             "frictionless": {"zero_costs": True},
             "cost_stress_3x": {"cost_multiplier": 3.0},
-            "weekly_hedge": {"hedge_every_n": 7},
+            "weekly_hedge": {"hedge_every_n": 5},
         },
     },
     "statistics": {
@@ -153,6 +173,17 @@ def _validate(cfg: dict) -> None:
         raise ConfigError("volatility.blend_weights must give ewma and yang_zhang weights summing to 1")
     if float(cfg["volatility"]["annualization_days"]) <= 0:
         raise ConfigError("volatility.annualization_days must be positive")
+    if int(cfg["underlying"]["contract_multiplier"]) <= 0:
+        raise ConfigError("underlying.contract_multiplier must be positive")
+    if not str(cfg["underlying"].get("symbol") or "").isalpha():
+        raise ConfigError("underlying.symbol must be a ticker such as SPY")
+    sc = cfg["scan"]
+    if not (0 < float(sc["moneyness_min"]) < float(sc["moneyness_max"])):
+        raise ConfigError("scan.moneyness_min must be positive and below scan.moneyness_max")
+    if not (0 <= int(sc["min_days_to_expiry"]) < int(sc["max_days_to_expiry"])):
+        raise ConfigError("scan.min_days_to_expiry must be below scan.max_days_to_expiry")
+    if int(sc["max_tickets"]) < 1:
+        raise ConfigError("scan.max_tickets must be at least 1")
     for name, sc in cfg["simulation"]["scenarios"].items():
         unknown = set(sc or {}) - {"zero_costs", "cost_multiplier", "hedge_every_n"}
         if unknown:

@@ -1,0 +1,33 @@
+# Template for a live SPY run:
+#   volarb fetch --config config/spy_live.yaml --data-dir data/live
+#   volarb run   --config config/spy_live.yaml --data-dir data/live --out runs/live
+# Fetch during US market hours. Before running, set test_end on or before the last full
+# trading day before your snapshot, and keep test_start at least six months later than
+# validation_end (the embargo). Every key not listed here takes the default in
+# src/volarb/config.py. Paths are relative to this file.
+run_id: spy_live
+output_dir: ../runs/spy_live
+
+underlying:
+  symbol: SPY
+  contract_multiplier: 100
+  dividend_yield: null          # null -> trailing 12-month cash dividends / spot
+
+data:
+  dir: ../data/live
+  snapshot_time_utc: null       # read from snapshot_meta.json written by `volarb fetch`
+
+time_split:
+  train_start: 2015-01-02
+  train_end: 2019-12-31
+  validation_start: 2020-01-02
+  validation_end: 2022-12-30
+  test_start: 2025-06-02
+  test_end: 2026-12-04
+
+scan:
+  min_days_to_expiry: 7
+  max_days_to_expiry: 400
+  moneyness_min: 0.80
+  moneyness_max: 1.20
+  max_tickets: 25

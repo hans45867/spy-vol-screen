@@ -64,3 +64,50 @@ def test_simulation_greeks_match_finite_differences(typ):
     assert delta == pytest.approx(fd_delta, abs=1e-6)
     assert vega == pytest.approx(fd_vega, rel=1e-6)
     assert vega_per_vol_point(S, 95.0, 0.3, R, 0.6) == pytest.approx(fd_vega / 100.0, rel=1e-6)
+
+
+# --- dividend yield (Black-Scholes-Merton) ----------------------------------------------
+Q = 0.015
+
+
+@pytest.mark.parametrize("k", [80.0, 100.0, 125.0])
+def test_put_call_parity_with_dividend_yield(k):
+    lhs = bs_price(S, k, T, R, SIG, "call", Q) - bs_price(S, k, T, R, SIG, "put", Q)
+    assert lhs == pytest.approx(S * math.exp(-Q * T) - k * math.exp(-R * T), abs=1e-10)
+
+
+def test_dividend_yield_lowers_calls_and_raises_puts():
+    assert bs_price(S, K, T, R, SIG, "call", Q) < bs_price(S, K, T, R, SIG, "call")
+    assert bs_price(S, K, T, R, SIG, "put", Q) > bs_price(S, K, T, R, SIG, "put")
+
+
+@pytest.mark.parametrize("typ", ["call", "put"])
+@pytest.mark.parametrize("k", [85.0, 100.0, 115.0])
+def test_implied_vol_round_trip_with_dividend_yield(typ, k):
+    price = bs_price(S, k, 0.4, R, 0.18, typ, Q)
+    assert bs_iv(price, S, k, 0.4, R, typ, Q) == pytest.approx(0.18, abs=1e-10)
+
+
+@pytest.mark.parametrize("typ", ["call", "put"])
+def test_trees_and_monte_carlo_converge_with_dividend_yield(typ):
+    bs = bs_price(S, K, T, R, SIG, typ, Q)
+    assert crr_binomial(S, K, T, R, SIG, 500, typ, q=Q) == pytest.approx(bs, abs=0.01)
+    assert trinomial_price(S, K, T, R, SIG, 500, typ, q=Q) == pytest.approx(bs, abs=0.01)
+    assert mc_price(S, K, T, R, SIG, 200_000, typ, q=Q) == pytest.approx(bs, abs=0.05)
+
+
+def test_american_call_on_a_dividend_payer_can_exceed_the_european():
+    eu = crr_binomial(S, 70.0, T, 0.01, SIG, 400, "call", "european", q=0.06)
+    am = crr_binomial(S, 70.0, T, 0.01, SIG, 400, "call", "american", q=0.06)
+    assert am > eu + 0.05
+
+
+@pytest.mark.parametrize("typ", ["call", "put"])
+def test_greeks_with_dividend_yield_match_finite_differences(typ):
+    p, delta, vega = bs_price_delta_vega(S, 95.0, 0.3, R, 0.25, typ, Q)
+    h = 1e-4
+    fd_delta = (bs_price(S + h, 95.0, 0.3, R, 0.25, typ, Q) - bs_price(S - h, 95.0, 0.3, R, 0.25, typ, Q)) / (2 * h)
+    fd_vega = (bs_price(S, 95.0, 0.3, R, 0.25 + h, typ, Q) - bs_price(S, 95.0, 0.3, R, 0.25 - h, typ, Q)) / (2 * h)
+    assert delta == pytest.approx(fd_delta, abs=1e-6)
+    assert vega == pytest.approx(fd_vega, rel=1e-6)
+    assert vega_per_vol_point(S, 95.0, 0.3, R, 0.25, Q) == pytest.approx(fd_vega / 100.0, rel=1e-6)

@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "volarb"
-version = "1.0.0"
-description = "BTC option volatility screening, cost sensitivity and scenario simulation"
+version = "2.0.0"
+description = "SPY option volatility screening, cost sensitivity and scenario simulation"
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
