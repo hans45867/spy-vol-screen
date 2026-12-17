@@ -16,6 +16,10 @@ Checks:
   R6 totals          scenario totals equal the sum of their tickets
   R7 replay          official-scenario rolls, marks, hedge, gross P&L and dividend cash re-derived
   R8 frictionless    the frictionless scenario has zero costs
+A check that cannot run is reported as SKIPPED with the reason, never as PASS. A skip is
+"expected" when there was nothing to check (for example no contract covered its costs, so
+there is no scenario to replay) and "unexpected" when an output file it needs is missing;
+an unexpected skip means the run is not verified (`all_passed` is false).
 Diagnostic (reported, not pass/fail):
   D1 vendor IV       our IV minus the implied vol Yahoo Finance reports for the same contract
 """
@@ -27,6 +31,15 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
+
+from .errors import RequiredDataError
+
+REQUIRED_OUTPUTS = ("frozen_params.json", "fair_vol.json", "screen_universe.csv")
+SCENARIO_CHECKS = ("R5 net = gross + dividends + interest - costs (every row)",
+                   "R5 costs = sum of cost components (every row)",
+                   "R6 scenario net = sum over tickets",
+                   "R7 official scenario replayed independently (rolls, marks, hedge, gross, dividends)",
+                   "R8 frictionless scenario has zero costs")
 
 
 def _ncdf(x):
@@ -65,6 +78,31 @@ def _check(name, diff, tol, detail=""):
             "max_abs_diff": diff, "tolerance": tol, "detail": detail}
 
 
+def _skip(name, reason, expected):
+    return {"check": name, "status": "SKIPPED", "max_abs_diff": float("nan"), "tolerance": float("nan"),
+            "detail": reason, "expected": bool(expected)}
+
+
+def _csv_or_none(path: Path):
+    """The CSV as a DataFrame, or None when the file is missing or has no columns."""
+    if not path.is_file() or path.stat().st_size == 0:
+        return None
+    try:
+        return pd.read_csv(path)
+    except pd.errors.EmptyDataError:
+        return None
+
+
+def summarize(results: list) -> dict:
+    passed = sum(c["status"] == "PASS" for c in results)
+    failed = sum(c["status"] == "FAIL" for c in results)
+    skipped = [c for c in results if c["status"] == "SKIPPED"]
+    unexpected = [c for c in skipped if not c.get("expected")]
+    return {"passed_n": passed, "failed_n": failed, "skipped_n": len(skipped),
+            "unexpected_skips_n": len(unexpected),
+            "all_passed": failed == 0 and not unexpected, "complete": failed == 0 and not skipped}
+
+
 def _local_dates(col) -> pd.DatetimeIndex:
     """'2024-03-15 00:00:00-04:00' -> 2024-03-15 (the provider's own calendar date)."""
     return pd.DatetimeIndex(pd.to_datetime(col.astype(str).str.slice(0, 10)))
@@ -84,12 +122,20 @@ def _read_dividends(path: Path) -> pd.Series:
 
 def run_checks(cfg: dict, out_dir: Path) -> dict:
     out_dir = Path(out_dir)
+    if not out_dir.is_dir():
+        raise RequiredDataError(f"run folder not found: {out_dir}. Pass the folder `volarb run` wrote "
+                                "with --out, or run `volarb run` first")
+    missing = [f for f in REQUIRED_OUTPUTS if not (out_dir / f).is_file()]
+    if missing:
+        raise RequiredDataError(f"cannot verify {out_dir}: {', '.join(missing)} missing. Re-run "
+                                "`volarb run` with this --out to regenerate the run, then check again")
     tol = float(cfg["checks"]["tolerance"])
     data_dir = Path(cfg["data"]["dir"])
     files = cfg["data"]["files"]
     frozen = json.loads((out_dir / "frozen_params.json").read_text(encoding="utf-8"))
     fv = json.loads((out_dir / "fair_vol.json").read_text(encoding="utf-8"))
-    surf = pd.read_csv(out_dir / "screen_universe.csv")
+    surf = _csv_or_none(out_dir / "screen_universe.csv")
+    surf = pd.DataFrame() if surf is None else surf
     results, diagnostics = [], {}
     mult = float(cfg["underlying"]["contract_multiplier"])
 
@@ -138,8 +184,8 @@ def run_checks(cfg: dict, out_dir: Path) -> dict:
                           f"recomputed {fair:.8f} vs pipeline {fv['fair_vol']:.8f}"))
 
     if surf.empty:
-        results.append({"check": "R2-R4 scan", "status": "PASS", "max_abs_diff": 0.0, "tolerance": tol,
-                        "detail": "empty screened universe; nothing to recompute"})
+        results.append(_skip("R2-R4 scan", "no contract passed the filters, so there is nothing to "
+                             "recompute", expected=True))
     else:
         T, r, K, S0 = (surf[c_].to_numpy(float) for c_ in ("ttm_years", "rate", "strike", "spot"))
         is_call = (surf["option_type"] == "call").to_numpy()
@@ -175,25 +221,41 @@ def run_checks(cfg: dict, out_dir: Path) -> dict:
                 "max": float(np.max(gap))}
 
     # R5-R8 on the scenario P&L
-    daily_path = out_dir / "scenario_daily.csv"
-    if daily_path.exists() and daily_path.stat().st_size > 0:
-        daily = pd.read_csv(daily_path)
+    tickets = _csv_or_none(out_dir / "tickets.csv")
+    n_tickets = 0 if tickets is None else len(tickets)
+    daily = _csv_or_none(out_dir / "scenario_daily.csv")
+    summary = _csv_or_none(out_dir / "cost_sensitivity.csv")
+    if tickets is None and not surf.empty:
+        for name in SCENARIO_CHECKS:
+            results.append(_skip(name, "tickets.csv is missing, so the scenario replay cannot be checked. "
+                                 "Re-run `volarb run` to regenerate it", expected=False))
+    elif n_tickets == 0:
+        for name in SCENARIO_CHECKS:
+            results.append(_skip(name, "no tickets: no screened contract covered its estimated costs, so "
+                                 "there is no scenario to check", expected=True))
+    elif daily is None or summary is None:
+        gone = " and ".join(f for f, d in (("scenario_daily.csv", daily), ("cost_sensitivity.csv", summary))
+                            if d is None)
+        for name in SCENARIO_CHECKS:
+            results.append(_skip(name, f"{gone} missing, so the scenario replay of {n_tickets} tickets cannot "
+                                 "be checked. Re-run `volarb run` to regenerate it", expected=False))
+    else:
         resid = (daily["gross_usd"] + daily["dividend_usd"] + daily["interest_usd"] - daily["costs_usd"]
                  - daily["net_usd"])
         parts = daily[["option_spread_usd", "hedge_cost_usd", "borrow_usd", "impact_usd",
                        "commission_usd"]].sum(axis=1)
         results.append(_check("R5 net = gross + dividends + interest - costs (every row)", resid, 1e-6))
         results.append(_check("R5 costs = sum of cost components (every row)", parts - daily["costs_usd"], 1e-6))
-        summary = pd.read_csv(out_dir / "cost_sensitivity.csv").set_index("scenario")
+        summary = summary.set_index("scenario")
         per_t = daily.groupby("scenario")["net_usd"].sum()
         results.append(_check("R6 scenario net = sum over tickets",
                               (per_t - summary.loc[per_t.index, "net_usd"]).to_numpy(), 1e-6))
         results.append(_gross_reprice(cfg, data_dir, files, daily, out_dir, q, spot["Close"], divs))
         if "frictionless" in summary.index:
-            results.append(_check("R8 frictionless scenario has zero costs",
-                                  [summary.loc["frictionless", "costs_usd"]], 1e-12))
-    report = {"checks": results, "diagnostics": diagnostics,
-              "all_passed": all(c_["status"] == "PASS" for c_ in results)}
+            results.append(_check(SCENARIO_CHECKS[4], [summary.loc["frictionless", "costs_usd"]], 1e-12))
+        else:
+            results.append(_skip(SCENARIO_CHECKS[4], "the config has no frictionless scenario", expected=True))
+    report = {"checks": results, "diagnostics": diagnostics, **summarize(results)}
     (out_dir / "checks.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
     return report
 

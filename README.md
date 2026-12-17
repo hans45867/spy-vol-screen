@@ -1,4 +1,132 @@
-# SPY Volatility Screen and Cost-Sensitivity Tool (WorkSwarm Skill)
+# SPY Volatility Screen and Cost-Sensitivity Tool (JiuwenSwarm Skill)
+
+> **On the offline demo, tripling trading costs turns a simulated gain of 1,779 USD into a
+> loss of 2,289 USD.** The demo runs on built-in synthetic sample data, so you can see
+> this result on your own machine in a few minutes. Ask: *"Using the sample data, what
+> happens if trading costs triple?"*
+
+## Quick start (if you have never used a Skill)
+
+### What can it do for me?
+It checks a list of SPY options to see which are priced as if the market will move much
+more, or much less, than SPY has recently moved. It then works out whether that gap would
+survive the cost of trading, and replays the trades to show how the result changes when
+costs go up.
+
+- **You provide** a question in the chat. For the demo you need no files: sample data is
+  included.
+- **You get back** a short answer in the chat, plus a written note
+  (`analytical_note.md`) and a spreadsheet (`arb_report.xlsx`) with every number.
+- **One limitation:** it is a learning tool, not a trading signal. In the demo none of the
+  22 flagged contracts is statistically significant, and the replay holds each option's
+  implied volatility fixed, which flatters or penalises the result depending on the day
+  the prices were taken.
+
+### How do I get started?
+1. **Get the app.** The Skill runs in **JiuwenSwarm**, openJiuwen's agent app (free,
+   Apache-2.0). Download it from https://openjiuwen.com/en/jiuwenswarm (Windows 10/11,
+   macOS on Apple Silicon) or install it with Python 3.11-3.14:
+   `pip install workswarm`, `jiuwenswarm-init`, `jiuwenswarm-start`, then open
+   http://localhost:5173. JiuwenSwarm needs a chat model. Add one under
+   **More → Configuration**. The model provider may charge for use, but the Skill itself
+   is free (MIT) and needs no API keys.
+2. **Get the Skill.** Download the `spy-vol-screen` folder from its openJiuwen Agentic Hub
+   listing, or get the source at https://github.com/hans45867/spy-vol-screen (green
+   **Code** button, then **Download ZIP**, then unzip). Rename the folder to
+   `spy-vol-screen` if it has a suffix.
+3. **Install it.** In JiuwenSwarm, click **Skills** in the left sidebar, then
+   **Import local skill** (top right), and enter the full path of the `spy-vol-screen`
+   folder, for example `C:\Users\<you>\Downloads\spy-vol-screen`. Alternatively, copy the
+   folder into `~/.jiuwenswarm/agent/workspace/skills/` (on Windows
+   `C:\Users\<you>\.jiuwenswarm\agent\workspace\skills\`).
+4. **Enable it.** Under **Skills → My Skills**, switch on **spy-vol-screen**. If it does
+   not appear, restart JiuwenSwarm.
+5. **Python packages.** The Skill runs Python 3.10 or later on the computer where
+   JiuwenSwarm runs, with the packages in `requirements.txt`. On the first run the agent
+   checks for them and asks before it installs anything. To install them yourself, run
+   `python -m pip install -r requirements.txt` in the folder.
+
+### What do I type?
+Open a new chat in JiuwenSwarm, paste this into the message box at the bottom and press
+Enter:
+
+```text
+Using the sample data, what happens if trading costs triple?
+```
+
+No files to attach: the sample data are in the Skill's `examples/synthetic/data` folder.
+The demo works offline and takes about 20 seconds after the packages are installed.
+
+### Did it work?
+An answer like this one means everything is set up correctly. The agent's wording will
+vary, but the numbers should match:
+
+> **Synthetic sample data. These prices are invented, so the results say nothing about
+> real markets.**
+>
+> We checked 25 contracts. 22 had a volatility gap larger than their estimated trading
+> cost, and all 22 were replayed as delta-hedged trades from July to December 2024.
+>
+> | scenario | trading costs (USD) | net result (USD) |
+> |---|---|---|
+> | official costs | 2,007.01 | **+1,779.41** |
+> | costs tripled | 6,021.03 | **-2,289.13** |
+>
+> Tripling costs adds about 4,000 USD of cost and turns the gain into a loss, so the
+> result depends heavily on trading costs. None of the 25 contracts was significant after
+> the Benjamini-Hochberg correction at 5% (smallest q-value 0.43).
+>
+> Independent checks: 12 passed, 0 failed, 0 skipped. The full note and spreadsheet are in
+> `runs/example_synthetic/` inside the Skill folder (`analytical_note.md`,
+> `arb_report.xlsx`).
+
+The same run from a terminal (`python scripts/volarb_cli.py run --config
+config/example_synthetic.yaml` in the Skill folder) prints:
+
+```text
+SYNTHETIC SAMPLE DATA: invented prices, not real market results.
+run example_synthetic: We checked 25 contracts; 22 had a vol gap larger than their estimated trading cost, and 22 became tickets for the scenario replay.
+Significant after Benjamini-Hochberg at 0.05: 0 of 25 (smallest q 0.43).
+Scenario net USD: official 1,779.41 | frictionless 3,813.68 | 3x costs -2,289.13 | weekly hedge -10,007.52
+Independent checks: 12 passed, 0 failed, 0 skipped
+outputs: <skill folder>/runs/example_synthetic
+```
+
+If the numbers differ, or a check fails or is skipped, the setup is not right. Compare with
+[`examples/synthetic/expected/key_numbers.json`](examples/synthetic/expected/key_numbers.json)
+and see [Troubleshooting](#troubleshooting).
+
+### What do the results mean? The first flagged contract, in plain English
+The note explains the top-ranked contract (ticket T001) for you. On the synthetic data:
+
+- **Why it made the list.** `SPY250620P00460000` is a put option with a strike of 460 USD,
+  15% below the 539.92 USD spot, expiring 20 June 2025. Its price implies that SPY will
+  swing about 23.2% a year. The benchmark built from SPY's recent moves says 14.0%. That
+  gap of 9.2 percentage points is the largest among the 25 contracts (z = 2.38). Trading
+  it in and out would cost about 34.80 USD, or 1.34 points, so 7.84 points of the gap
+  remain after costs. That makes it the top candidate to *sell* volatility.
+- **What we can conclude.** Very little. Taken alone, its p-value is 0.017. But 25
+  contracts were tested at once, and after correcting for that (Benjamini-Hochberg) its
+  q-value is 0.43, far above the 5% threshold. We cannot tell the gap apart from the
+  ordinary spread expected among 25 contracts. It is also a low-strike put, and these
+  normally trade at a higher implied volatility than a flat benchmark (the "skew"). So the
+  gap is expected and is not a sign of mispricing. Its 949.92 USD profit in the replay
+  mostly reflects the fixed-volatility assumption.
+
+### Troubleshooting
+- **`No module named ...`**: install the packages (step 5 above).
+- **"We checked N contracts and none covered the estimated costs"**: the scan finished
+  and found no trade worth its costs. This is a valid result, not an error. The scenario
+  checks R5-R8 are then listed as *skipped*, because there is nothing to replay.
+- **`ERROR (RequiredDataError) ... not found`**: an input file is missing. The message
+  names it. Point `--data-dir` at the folder that holds it, or re-fetch.
+- **`volarb check` says "verification incomplete"** (exit code 2): a run file is missing,
+  so some checks could not run. They are listed as `SKIPPED` with the reason. Re-run
+  `volarb run` with the same `--out` to regenerate them.
+- **`... was frozen for a different config`**: you changed the config but reused an output
+  folder. Pass a new `--out`.
+
+## About the tool
 
 `volarb` screens listed SPY options for implied volatility (IV) that diverges from a
 realized-volatility benchmark, estimates what it would cost to trade each candidate, and
@@ -27,8 +155,8 @@ configuration values, but only SPY is tested and documented.
   scipy 1.13.1, PyYAML 6.0.3, openpyxl 3.1.2, arch 9.0.0, requests 2.34.2, yfinance 1.3.0,
   pytest 7.4.4.
 - No API keys. Network access is needed only for `volarb fetch`; the example runs offline.
-- WorkSwarm (openJiuwen) is needed only to run the agent skill in
-  [`skills/spy-vol-scanner-skill`](skills/spy-vol-scanner-skill/SKILL.md); the package runs
+- JiuwenSwarm (openJiuwen; PyPI `workswarm`) is needed only to run the agent skill defined in
+  [`SKILL.md`](SKILL.md); the package runs
   without it.
 
 **Input files/fields, units, sources, and data-access instructions:**
@@ -48,7 +176,7 @@ configuration values, but only SPY is tested and documented.
 Yahoo often shows zero bids, and the run then stops with a clear error. All paths in a
 config are relative to the config file, and `--data-dir` / `--out` override them.
 
-**How to start (exact command or skill invocation):**
+**How to start from the command line (without JiuwenSwarm):**
 
 ```bash
 git clone https://github.com/hans45867/spy-vol-screen.git
@@ -59,7 +187,7 @@ pip install -r requirements.txt
 pip install -e .
 
 volarb run --config config/example_synthetic.yaml        # offline example, about 20 s
-pytest                                                   # 92 tests
+pytest                                                   # 102 tests
 
 # live data (a new snapshot, so new results). First edit config/spy_live.yaml so that
 # test_end is on or before the last full trading day before you fetch.
@@ -67,12 +195,25 @@ volarb fetch --config config/spy_live.yaml --data-dir data/live
 volarb run   --config config/spy_live.yaml --data-dir data/live --out runs/live
 ```
 
-`python -m volarb ...` works the same as `volarb ...`. Exit codes: 0 success, 2 required
+`python -m volarb ...` and `python scripts/volarb_cli.py ...` (no `pip install -e .`
+needed) work the same as `volarb ...`. Exit codes: 0 success, 2 required
 data missing or unusable, 3 an independent check failed, 4 configuration error.
 
-As a WorkSwarm skill: copy `skills/spy-vol-scanner-skill` into your WorkSwarm `skills/`
-directory and invoke `spy-vol-screen`. The agent asks for explicit approval at Gate A
-(before `volarb fetch`) and Gate B (after `volarb calibrate`, before the screen).
+As a JiuwenSwarm skill: see the [Quick start](#quick-start-if-you-have-never-used-a-skill).
+The offline demo needs no approvals. For live data the agent asks for explicit approval at
+Gate A (before `volarb fetch`) and Gate B (after `volarb calibrate`, before the screen).
+
+**Edge cases and regression tests** (run them with `pytest tests/test_edge_cases.py`, about 1 minute):
+- *Valid input, no matches:* `costs.commission_per_contract_side: 5000` leaves no contract
+  worth its costs. The run finishes with exit code 0 and says "We checked 25 contracts and
+  none covered the estimated costs". Checks R5-R8 are reported as skipped, with the reason.
+- *Missing input:* a missing data file stops the run with exit code 2 and names the file.
+  `volarb check` on a run folder missing `scenario_daily.csv` lists 5 `SKIPPED` checks,
+  prints "verification incomplete" and exits with code 2. It no longer reports success.
+- *Known answer, repeated row:* the test puts the same contract on lines 2 and 5 of the
+  option-chain CSV. The run reports both lines, screens the contract once and reproduces the
+  expected tickets. If the two lines have different quotes, the run stops and names both
+  lines.
 
 **One small example and its expected checks:**
 [`examples/synthetic/data`](examples/synthetic/data) holds a fixed synthetic dataset: a
@@ -94,7 +235,7 @@ should report:
 | frictionless / 3x costs / weekly hedge net USD | 3,813.68 / -2,289.13 / -10,007.52 |
 | jump days | 3, contributing -3,723.83 USD |
 | VIX at snapshot / test-window mean | 17.89 / 15.52 (the note warns that short-vol P&L is likely overstated) |
-| independent checks | 12 of 12 PASS |
+| independent checks | 12 passed, 0 failed, 0 skipped |
 
 The full set is in [`examples/synthetic/expected/key_numbers.json`](examples/synthetic/expected/key_numbers.json),
 and `tests/test_example_end_to_end.py` compares a fresh run against it. The tests also cover
@@ -188,7 +329,10 @@ spot history, unknown snapshot time, Yahoo unavailable), each of which stops the
 | `config/` | `example_synthetic.yaml` (offline example), `spy_live.yaml` (live template) |
 | `examples/synthetic/` | generator, fixed dataset, expected key numbers |
 | `tests/` | pricing, cost accounting, required-data failures, end-to-end example |
-| `skills/spy-vol-scanner-skill/` | the WorkSwarm skill definition |
+| `SKILL.md` | the JiuwenSwarm skill definition (the repository folder is the skill folder) |
+| `scripts/volarb_cli.py` | runs `volarb` from the folder without installing it |
+| `tools/build_skill_folder.py` | builds the folder and zip to upload to the Agentic Hub |
+| `assets/icon.png` | listing icon |
 
 **Reused work, AI assistance, license, and attribution:**
 - Built for the HKUST Finance x AI WorkSwarm final project. This community version adapts
@@ -207,4 +351,4 @@ spot history, unknown snapshot time, Yahoo unavailable), each of which stops the
 
 **openJiuwen GitHub link; public project version:**
 - openJiuwen repo: https://github.com/openJiuwen-ai/jiuwenswarm
-- Project version: `volarb` 2.0.0 (SPY community version).
+- Project version: skill `spy-vol-screen` 1.0.0; package `volarb` 2.1.0 (SPY community version).
