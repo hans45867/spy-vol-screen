@@ -7,4 +7,4 @@ simulation is not a causal historical backtest: contracts and implied volatility
 from a single later snapshot (see README, "Financial scope").
 """
 
-__version__ = "2.0.0"
+__version__ = "2.1.0"

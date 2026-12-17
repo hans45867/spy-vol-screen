@@ -94,7 +94,9 @@ def run(cfg: dict, check: bool = True) -> dict:
     _csv(tickets, out / "tickets.csv")
     facts.update({"quotes_n": int(len(quotes)), "two_sided_n": int(quotes["mid"].notna().sum()),
                   "filtered_n": int(len(universe)), "iv_unavailable_n": int(len(universe) - len(surface)),
-                  "snapshot_time_utc": ds.snapshot_time.isoformat(), "valuation_date": fair["valuation_date"]})
+                  "snapshot_time_utc": ds.snapshot_time.isoformat(), "valuation_date": fair["valuation_date"],
+                  "synthetic_data": ds.synthetic, "duplicate_chain_rows": ds.duplicates})
+    facts["outcome"] = scan_outcome(facts)
     if not surface.empty:
         facts["pricing_consistency_max_abs_vol_pts"] = {
             c: float(surface[c].abs().max()) for c in
@@ -140,11 +142,11 @@ def run(cfg: dict, check: bool = True) -> dict:
                 jump, jf = jump_decomposition(ds.spot["Close"], pdly["net_usd"].rename(index=pd.Timestamp), cfg)
                 jf["date"] = jf["date"].map(lambda d: pd.Timestamp(d).date().isoformat())
                 _csv(jf, out / "jump_days.csv")
-    sens = pd.DataFrame(scen_rows)
+    sens = pd.DataFrame(scen_rows, columns=None if scen_rows else ["scenario", *PNL_COLUMNS])
     _csv(sens, out / "cost_sensitivity.csv")
 
     manifest = {
-        "run_id": cfg["run_id"], "symbol": ds.symbol, "volarb_version": __version__, "python": platform.python_version(),
+        "run_id": cfg["run_id"], "symbol": ds.symbol, "synthetic_data": ds.synthetic, "volarb_version": __version__, "python": platform.python_version(),
         "numpy": np.__version__, "pandas": pd.__version__,
         "config_file": Path(cfg["_config_path"]).name, "config_sha256": cfg["_config_sha256"],
         "snapshot_time_utc": ds.snapshot_time.isoformat(), "valuation_date": fair["valuation_date"],
@@ -156,7 +158,7 @@ def run(cfg: dict, check: bool = True) -> dict:
     iv_level = {"vix_snapshot": facts.get("vix_close"),
                 "vix_test_mean": float(vix_test.mean()) if len(vix_test) else None}
     summary = {
-        "run_id": cfg["run_id"], "fair_vol": fair, "ewma_lambda": frozen["ewma_lambda"],
+        "run_id": cfg["run_id"], "synthetic_data": ds.synthetic, "fair_vol": fair, "ewma_lambda": frozen["ewma_lambda"],
         "iv_level": iv_level,
         "n_trials": n_trials, "scan": facts,
         "tickets": tickets["ticket_id"].tolist() if len(tickets) else [],
@@ -169,11 +171,33 @@ def run(cfg: dict, check: bool = True) -> dict:
     if check:
         report = run_checks(cfg, out)
         summary["checks_passed"] = report["all_passed"]
+        summary["checks"] = {k: report[k] for k in ("passed_n", "failed_n", "skipped_n", "unexpected_skips_n",
+                                                     "complete")}
+        summary["checks"]["skipped"] = [{"check": c["check"], "reason": c["detail"]}
+                                        for c in report["checks"] if c["status"] == "SKIPPED"]
+        write_json(out / "summary.json", summary)
     write_reports(cfg, out)
     if check and not summary["checks_passed"]:
-        failed = [c["check"] for c in report["checks"] if c["status"] != "PASS"]
+        failed = [c["check"] for c in report["checks"]
+                  if c["status"] == "FAIL" or (c["status"] == "SKIPPED" and not c.get("expected"))]
         raise CheckFailedError(f"independent checks failed: {failed} (see {out / 'checks.json'})")
     return summary
+
+
+def scan_outcome(facts: dict) -> str:
+    """One plain sentence saying the scan finished and what it found."""
+    n, cands = facts.get("universe_n", 0), facts.get("candidate_n", 0)
+    if not facts.get("filtered_n"):
+        return (f"The scan finished: none of the {facts.get('quotes_n', 0)} contracts in the chain passed the "
+                "liquidity, expiry and moneyness filters, so there is nothing to screen or replay.")
+    if not n:
+        return (f"The scan finished: {facts.get('filtered_n')} contracts passed the filters but none had an "
+                "implied vol inside the no-arbitrage bounds, so there is nothing to screen or replay.")
+    if not cands:
+        return (f"We checked {n} contracts and none covered the estimated costs, so there are no tickets and "
+                "no scenario replay. The scan finished normally.")
+    return (f"We checked {n} contracts; {cands} had a vol gap larger than their estimated trading cost, "
+            f"and {facts.get('tickets_n')} became tickets for the scenario replay.")
 
 
 def _csv(df: pd.DataFrame, path: Path) -> None:

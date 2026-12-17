@@ -13,7 +13,12 @@ import pandas as pd
 
 def _read(out: Path, name: str) -> pd.DataFrame:
     p = out / name
-    return pd.read_csv(p) if p.exists() and p.stat().st_size > 0 else pd.DataFrame()
+    if not p.exists() or p.stat().st_size == 0:
+        return pd.DataFrame()
+    try:
+        return pd.read_csv(p)
+    except pd.errors.EmptyDataError:     # an empty table written without columns
+        return pd.DataFrame()
 
 
 def _j(out: Path, name: str) -> dict:
@@ -92,6 +97,45 @@ def iv_level_sentence(lvl: dict, short_n, long_n) -> str:
     return f"{head} {tail}\n"
 
 
+SYNTHETIC_BANNER = ("SYNTHETIC SAMPLE DATA: the prices, dividends, VIX, rates and option quotes in this run are "
+                    "invented (examples/synthetic) and say nothing about real markets.")
+
+
+def first_ticket_sentence(t: dict, u: dict, facts: dict, per_ticket: pd.DataFrame, synthetic: bool) -> str:
+    """Plain-language reading of the top-ranked ticket: why it is on the list, what it shows."""
+    put = t["option_type"] == "put"
+    S, K = float(u["spot"]), float(t["strike"])
+    gap, iv, fair = float(u["divergence_vol_pts"]), float(t["iv_pct"]), 100 * float(t["fair_vol"])
+    n, alpha = facts.get("universe_n"), facts.get("fdr_alpha", 0.05)
+    side = "sell volatility (short vol)" if t["side"] == "short_vol" else "buy volatility (long vol)"
+    where = f"{abs(K / S - 1) * 100:.0f}% {'below' if K < S else 'above'}"
+    data = " on synthetic data" if synthetic else ""
+    L = [f"**Why {t['ticket_id']} made the list{data}.** {t['instrument']} is a {t['option_type']} with strike "
+         f"{K:g} USD expiring {t['expiry']}, {where} the {S:.2f} USD spot. Its bid/ask mid of {float(u['mid']):.3f} "
+         f"USD implies a volatility of {iv:.1f}%, against the fair-vol benchmark of {fair:.1f}%: "
+         f"{abs(gap):.1f} vol points {'higher' if gap > 0 else 'lower'}. That is the most unusual gap among the "
+         f"{n} screened contracts (z = {float(t['z_score']):.2f}). A round trip would cost about "
+         f"{float(u['cost_usd_roundtrip']):.2f} USD per contract (part of the {float(u['ask']) - float(u['bid']):.2f} "
+         f"USD bid-ask spread plus commissions), or {float(t['cost_vol_pts']):.2f} vol points, so "
+         f"{float(t['net_edge_vol_pts']):.2f} vol points of the gap remain after costs. That makes it the top "
+         f"candidate to {side}."]
+    concl = (f"**What we can conclude.** Very little. On its own its p-value is {float(u['p_value']):.3f}, but "
+             f"{n} contracts were tested at once; after the Benjamini-Hochberg correction its q-value is "
+             f"{float(t['fdr_q']):.2f}, far above {alpha:g}, so we cannot tell this gap apart from the ordinary "
+             f"spread expected among {n} contracts.")
+    if put and K < S and gap > 0:
+        concl += (" It is also a low-strike put, and those normally trade at a higher IV than a flat benchmark "
+                  "(the index skew), so the gap is expected rather than a sign of mispricing.")
+    L.append(concl)
+    if len(per_ticket):
+        r = per_ticket[(per_ticket["scenario"] == "official") & (per_ticket["ticket_id"] == t["ticket_id"])]
+        if len(r):
+            L.append(f"In the official scenario replay it netted {_usd(float(r['net_usd'].iloc[0]))} USD, but "
+                     "that replay holds the snapshot IV fixed, so it describes the assumption more than the "
+                     "contract.")
+    return "\n\n".join(L) + "\n"
+
+
 def write_reports(cfg: dict, out) -> None:
     out = Path(out)
     est, uni, tix = _read(out, "estimators.csv"), _read(out, "screen_universe.csv"), _read(out, "tickets.csv")
@@ -101,11 +145,14 @@ def write_reports(cfg: dict, out) -> None:
     facts, fair = summary.get("scan", {}), summary.get("fair_vol", {})
     sym = fair.get("symbol") or cfg["underlying"]["symbol"]
     mult = cfg["underlying"]["contract_multiplier"]
+    synthetic = bool(summary.get("synthetic_data"))
 
     # --- workbook ---------------------------------------------------------------------
     check_df = pd.DataFrame(checks.get("checks", []))
     lineage = pd.DataFrame([{"input": k, **v} for k, v in manifest.get("inputs", {}).items()])
     overview = pd.DataFrame([
+        ("data", SYNTHETIC_BANNER if synthetic else "market data fetched by volarb fetch (see Data_Lineage)"),
+        ("result", facts.get("outcome")),
         ("run_id", summary.get("run_id")),
         ("what this is", "volatility screen + cost sensitivity + rolling SCENARIO replay (not a causal backtest)"),
         ("snapshot_time_utc", manifest.get("snapshot_time_utc")),
@@ -120,6 +167,8 @@ def write_reports(cfg: dict, out) -> None:
         ("tickets simulated", facts.get("tickets_n")),
         ("official scenario net USD", summary.get("scenarios", {}).get("official", {}).get("net_usd")),
         ("all independent checks passed", checks.get("all_passed")),
+        ("independent checks passed / failed / skipped",
+         f"{checks.get('passed_n')} / {checks.get('failed_n')} / {checks.get('skipped_n')}"),
     ], columns=["item", "value"])
     with pd.ExcelWriter(out / "arb_report.xlsx", engine="openpyxl") as xw:
         overview.to_excel(xw, sheet_name="Overview", index=False)
@@ -140,6 +189,8 @@ def write_reports(cfg: dict, out) -> None:
     pc = facts.get("pricing_consistency_max_abs_vol_pts", {})
     L = []
     L.append(f"# Analytical note: run `{summary.get('run_id')}`\n")
+    if synthetic:
+        L.append(f"> **{SYNTHETIC_BANNER}**\n")
     L.append("Generated by `volarb` from this run's output files. Every number below is in a CSV/JSON "
              "file in the same directory.\n")
     L.append("## 1. What this run is\n")
@@ -192,6 +243,11 @@ def write_reports(cfg: dict, out) -> None:
              f"(smallest q {_f(facts.get('min_q'), 3)}). Contracts with positive net edge after costs: "
              f"{facts.get('candidate_n')}; the top {facts.get('tickets_n')} by |z| become tickets "
              f"({facts.get('short_vol_n')} short vol, {facts.get('long_vol_n')} long vol).\n")
+    if facts.get("outcome"):
+        L.append(f"**{facts['outcome']}**\n")
+    for d in facts.get("duplicate_chain_rows") or []:
+        L.append(f"Duplicate input: {d['contract']} appears on lines {', '.join(map(str, d['csv_lines']))} of the "
+                 "option-chain CSV with identical quotes; it was screened once.\n")
     L.append("The z-scores compare contracts with each other on one snapshot. A uniform offset between "
              "IV and fair vol (for example from the variance risk premium, which usually keeps index IV "
              "above realized vol) moves every divergence the same way and leaves the z-scores unchanged. "
@@ -201,6 +257,9 @@ def write_reports(cfg: dict, out) -> None:
         L.append(_md_table(tix.head(10), ["ticket_id", "instrument", "side", "entry_date", "z_score",
                                           "gross_edge_vol_pts", "cost_vol_pts", "net_edge_vol_pts"]))
         L.append("")
+        u = uni.set_index("instrument").loc[tix.iloc[0]["instrument"]].to_dict() if len(uni) else None
+        if u:
+            L.append(first_ticket_sentence(tix.iloc[0].to_dict(), u, facts, per_t, synthetic))
     L.append("## 5. Scenario simulation and cost sensitivity\n")
     L.append("Rolling replay: no listing dates are available, so each ticket is replayed as the same trade "
              "repeated back to back from test_start: a contract with the ticket's moneyness and days to expiry, "
@@ -219,6 +278,12 @@ def write_reports(cfg: dict, out) -> None:
         money = ["gross_usd", "dividend_usd", "interest_usd", "costs_usd", "net_usd", "max_drawdown_usd"]
         L.append(_md_table(sens, ["scenario", "rolls", "gross_usd", "dividend_usd", "interest_usd", "costs_usd",
                                   "net_usd", "sharpe_ann", "max_drawdown_usd"], {c: _usd for c in money}))
+        st = sc.get("cost_stress_3x")
+        if off and st:
+            turn = "turns" if (off["net_usd"] >= 0) != (st["net_usd"] >= 0) else "moves"
+            L.append(f"\n**Cost sensitivity in one line:** tripling every trading cost {turn} the official net of "
+                     f"{_usd(off['net_usd'])} USD into {_usd(st['net_usd'])} USD (costs rise from "
+                     f"{_usd(off['costs_usd'])} to {_usd(st['costs_usd'])} USD).")
         L.append("\nIdentity on every row and every scenario: net = gross + dividends + interest - costs "
                  "(check R5).\n")
         if off:
@@ -240,8 +305,14 @@ def write_reports(cfg: dict, out) -> None:
              "non-jump mean is over non-jump days only.\n")
     L.append("## 7. Independent checks\n")
     if len(check_df):
+        L.append(f"{checks.get('passed_n')} passed, {checks.get('failed_n')} failed, "
+                 f"{checks.get('skipped_n')} skipped.\n")
         L.append(_md_table(check_df, ["check", "status", "max_abs_diff", "tolerance"],
-                           {"max_abs_diff": lambda v: f"{v:.2e}", "tolerance": lambda v: f"{v:.0e}"}))
+                           {"max_abs_diff": lambda v: "-" if pd.isna(v) else f"{v:.2e}",
+                            "tolerance": lambda v: "-" if pd.isna(v) else f"{v:.0e}"}))
+        for c in checks.get("checks", []):
+            if c["status"] == "SKIPPED":
+                L.append(f"\n- Skipped, {c['check']}: {c['detail']}")
         d1 = checks.get("diagnostics", {}).get("D1_iv_minus_vendor_iv_vol_pts")
         if d1:
             L.append(f"\nDiagnostic: our IV minus the IV Yahoo Finance reports ranges {d1['min']:.2f} to "

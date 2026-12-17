@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "volarb"
-version = "2.0.0"
+version = "2.1.0"
 description = "SPY option volatility screening, cost sensitivity and scenario simulation"
 readme = "README.md"
 license = "MIT"
@@ -32,3 +32,4 @@ where = ["src"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+pythonpath = ["src"]

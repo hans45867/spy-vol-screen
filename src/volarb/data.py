@@ -44,6 +44,8 @@ class Dataset:
     snapshot_time: pd.Timestamp   # tz-aware UTC
     symbol: str = "SPY"
     files: dict = field(default_factory=dict)   # key -> {"file", "sha256", "bytes"}
+    synthetic: bool = False       # snapshot_meta.json says the data are invented (the example)
+    duplicates: list = field(default_factory=list)  # identical repeated chain rows, counted once
 
     @property
     def valuation_date(self) -> pd.Timestamp:
@@ -124,11 +126,48 @@ def _read_option_chain(path: Path, key: str, symbol: str) -> pd.DataFrame:
         raise RequiredDataError(f"'{key}' ({path.name}) lacks columns {missing}")
     if df.empty:
         raise RequiredDataError(f"'{key}' ({path.name}) contains no option rows")
+    df, dups = _dedupe_chain(df, path.name)
     roots = df["contractSymbol"].astype(str).str.extract(OCC_RE)[0]
     if not (roots == symbol).any():
         found = sorted(set(roots.dropna()))[:5]
         raise RequiredDataError(f"'{key}' ({path.name}) has no {symbol} contracts (found {found or 'none'})")
-    return df[roots == symbol].reset_index(drop=True)
+    out = df[roots == symbol].reset_index(drop=True)
+    out.attrs["duplicates"] = dups
+    return out
+
+
+QUOTE_FIELDS = ["lastTradeDate", "strike", "bid", "ask", "volume", "openInterest"]
+
+
+def _dedupe_chain(df: pd.DataFrame, fname: str):
+    """A contract listed more than once: identical rows are counted once and reported;
+    rows with different quotes stop the run, since either could be the real quote.
+
+    Line numbers are those of the CSV file (line 1 is the header)."""
+    sym = df["contractSymbol"].astype(str)
+    dup = sym[sym.duplicated(keep=False)]
+    groups = []
+    for contract, idx in dup.groupby(dup).groups.items():
+        lines = [int(i) + 2 for i in idx]
+        quotes = df.loc[idx, QUOTE_FIELDS].astype(str)
+        if len(quotes.drop_duplicates()) > 1:
+            raise RequiredDataError(
+                f"option chain ({fname}) lists {contract} on lines {_and(lines)} with different quotes; "
+                "a chain lists each contract once. Re-fetch the chain, or delete the wrong line and run again")
+        groups.append({"contract": contract, "csv_lines": lines})
+    if groups:
+        df = df[~sym.duplicated(keep="first")]
+    return df, groups
+
+
+def _and(items) -> str:
+    items = [str(i) for i in items]
+    return items[0] if len(items) == 1 else ", ".join(items[:-1]) + " and " + items[-1]
+
+
+def _snapshot_meta(data_dir: Path) -> dict:
+    meta = data_dir / "snapshot_meta.json"
+    return json.loads(meta.read_text(encoding="utf-8")) if meta.is_file() else {}
 
 
 def _snapshot_time(cfg: dict, data_dir: Path) -> pd.Timestamp:
@@ -171,7 +210,9 @@ def load_dataset(cfg: dict) -> Dataset:
     files = {k: {"file": p.name, "sha256": sha256_file(p), "bytes": p.stat().st_size}
              for k, p in paths.items()}
     ds = Dataset(spot=spot, dividends=dividends, vix=vix, rate_3m=r3, rate_1y=r1, chain=chain,
-                 snapshot_time=snap, symbol=symbol, files=files)
+                 snapshot_time=snap, symbol=symbol, files=files,
+                 synthetic=bool(_snapshot_meta(data_dir).get("synthetic", False)),
+                 duplicates=chain.attrs.get("duplicates", []))
     snap_day = snap.tz_localize(None).normalize()
     if r3.index.min() > snap_day or r1.index.min() > snap_day:
         raise RequiredDataError("rate series have no observation on or before the snapshot date")
